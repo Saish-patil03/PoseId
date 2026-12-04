@@ -1,0 +1,87 @@
+# PoseID — Multi-Modal Person Identity Detection Configuration
+
+source:
+  input: 0                       # Webcam index (0), RTSP URL, or local video path
+  width: 1280
+  height: 720
+  fps: 30
+  reconnect_delay_sec: 2.0
+  max_queue_size: 1              # Latest-frame drop-stale queue for live streams
+  drop_stale: null               # null = auto (true for webcam/RTSP, false for video files)
+
+device:
+  preferred: "auto"              # "auto" | "cuda" | "mps" | "cpu"
+  onnx_providers:
+    - "auto"                     # auto resolves CUDA -> CoreML -> CPU
+
+perception:
+  pose_model: "yolo11s-pose.pt"  # Configurable: yolo11s-pose.pt, yolo11n-pose.pt, yolov8s-pose.pt
+  tracker_config: "botsort.yaml" # Built-in BoT-SORT tracker
+  conf_threshold: 0.40
+  iou_threshold: 0.50
+  imgsz: 640
+  classes: [0]                   # COCO class 0 = person
+
+quality_gate:
+  min_face_width: 64             # Minimum face ROI width in pixels
+  min_face_height: 64            # Minimum face ROI height in pixels
+  min_laplacian_var: 85.0        # Variance of Laplacian sharpness threshold
+  min_frontality_score: 0.45     # 0..1 pose-guided frontality gate
+  max_yaw_degrees: 35.0          # Maximum allowed absolute head yaw angle
+  min_keypoint_conf: 0.35        # Minimum YOLO-Pose keypoint confidence
+  face_crop_expand: 0.25         # Tight face ROI expansion factor
+  head_search_expand: 1.85       # Expanded head ROI passed to SCRFD + 5-pt alignment
+
+identity:
+  face_model_name: "buffalo_l"   # InsightFace model pack (SCRFD + ArcFace ResNet50)
+  face_det_size: [640, 640]      # Fixed input size for CoreML/CUDA stability
+  face_det_thresh: 0.50
+  reverify_interval: 20          # Re-verify locked tracks every N frames (N=20)
+  reid_model_name: "osnet_x1_0"  # Primary body Re-ID backbone
+  reid_model_path: "models/osnet_x1_0.onnx"
+  reid_fallback_path: "models/resnet50_reid.onnx"
+  reid_weights_dir: "models/weights"
+  reid_input_size: [256, 128]    # [height, width]
+  reid_auto_download: true
+  reid_min_crop_width: 48
+  reid_min_crop_height: 96
+
+matcher:
+  face_threshold: 0.55           # Minimum cosine similarity sim_1 for valid face match
+  margin_delta: 0.08             # Minimum margin (sim_1 - sim_2) against runner-up person
+  reid_threshold: 0.68           # Cosine similarity threshold for short-term body Re-ID fallback
+  reid_margin_delta: 0.06        # Margin against other active session Re-ID identities
+  voting_window: 5               # Sliding window size K=5
+  min_votes_to_lock: 3           # Minimum consistent votes to lock an identity
+  overwrite_min_votes: 4         # Stronger evidence needed to overwrite an already-locked ID
+  overwrite_min_similarity: 0.68 # Higher similarity required to overwrite an existing lock
+  session_reid_ttl_sec: 300.0    # Short-term session memory TTL for body Re-ID
+  session_reid_ema_alpha: 0.25   # Exponential moving average rate for live Re-ID template
+  track_stale_frames: 60         # Remove per-track voting state after N unseen frames
+
+registry:
+  db_path: "data/registry/poseid.db"
+  index_path: "data/registry/embeddings.faiss"
+  use_faiss: true                # Uses FAISS IndexFlatIP if installed; falls back to NumPy
+  conflict_threshold: 0.65       # Warn if newly enrolled person is close to existing person
+  embedding_dim: 512
+
+enrollment:
+  target_samples: 12             # 10-15 clean L2-normalized embeddings per person
+  min_samples: 5
+  min_pose_diversity_cosine_max: 0.985
+  sample_interval_sec: 0.35
+  video_frame_stride: 10
+
+visualization:
+  show_skeleton: true
+  show_debug: true
+  window_name: "PoseID — Multi-Modal Person Identity"
+  max_display_width: 1440
+
+web:
+  host: "0.0.0.0"
+  port: 8000
+  jpeg_quality: 82
+  max_event_log: 200
+  target_fps: 15.0               # Frame pacing to keep laptop thermals cool (0 = uncapped)

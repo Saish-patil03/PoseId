@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Model Weights & ONNX Exports (auto-downloaded via setup / runtime)
+models/
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# Local Registry Database & Biometric Vectors
+data/registry/
+data/enroll/
+data/eval/
+reports/
+*.db
+*.sqlite
+*.faiss
+*.mp4
+*.avi
+*.mov

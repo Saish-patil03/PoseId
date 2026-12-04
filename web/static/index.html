@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PoseID — Multi-Modal Person Identity</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-pulse" id="ws-indicator" title="WebSocket Status"></span>
+      <span class="brand-title">PoseID</span>
+      <span class="brand-sub">MULTI-MODAL IDENTITY ENGINE</span>
+    </div>
+
+    <div class="telemetry-strip">
+      <div class="metric-pill">
+        <span class="metric-label">FPS</span>
+        <span class="metric-value mono" id="stat-fps">0.0</span>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label">POSE</span>
+        <span class="metric-value mono" id="stat-pose">0.0 ms</span>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label">FACE</span>
+        <span class="metric-value mono" id="stat-face">0.0 ms</span>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label">RE-ID</span>
+        <span class="metric-value mono" id="stat-reid">0.0 ms</span>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label">DEVICE</span>
+        <span class="metric-value mono" id="stat-device">--</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <form id="source-form" class="source-form">
+        <input id="source-input" type="text" placeholder="0 / RTSP / video.mp4" aria-label="Video Source" />
+        <button type="submit" class="btn btn-ghost">Switch</button>
+      </form>
+      <button id="btn-skeleton" class="btn btn-toggle active" type="button">Skeleton</button>
+      <button id="btn-debug" class="btn btn-toggle active" type="button">Debug</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Primary Video & Active Tracks -->
+    <section class="stage-column">
+      <div class="video-card">
+        <div class="video-header">
+          <span class="card-label">LIVE PERCEPTION STREAM</span>
+          <div class="video-badges">
+            <span class="badge badge-neutral mono" id="badge-reid">OSNET</span>
+            <span class="badge badge-neutral mono" id="badge-backend">FAISS</span>
+            <span class="badge badge-live">LIVE</span>
+          </div>
+        </div>
+        <div class="video-frame-wrap">
+          <img id="mjpeg-stream" src="/api/stream" alt="PoseID Live Video Stream" />
+        </div>
+      </div>
+
+      <div class="panel tracks-panel">
+        <div class="panel-header">
+          <span class="card-label">ACTIVE TRACKS</span>
+          <span class="mono muted" id="tracks-summary">0 Active</span>
+        </div>
+        <div id="tracks-grid" class="tracks-grid">
+          <div class="empty-state">No people currently tracked in frame.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Sidebar: Calibration, Event Log, Enrollment -->
+    <aside class="sidebar">
+      <!-- Threshold Calibration -->
+      <section class="panel">
+        <div class="panel-header">
+          <span class="card-label">ANTI-FALSE-POSITIVE CALIBRATION</span>
+          <span class="mono muted">DUAL-CHECK</span>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-row">
+            <label for="slider-face-thresh">Face Cosine Threshold</label>
+            <span class="mono val" id="val-face-thresh">0.55</span>
+          </div>
+          <input id="slider-face-thresh" type="range" min="0.35" max="0.75" step="0.01" value="0.55" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-row">
+            <label for="slider-margin">Margin Delta (sim₁ − sim₂)</label>
+            <span class="mono val" id="val-margin">0.08</span>
+          </div>
+          <input id="slider-margin" type="range" min="0.00" max="0.25" step="0.01" value="0.08" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-row">
+            <label for="slider-reid-thresh">Body Re-ID Threshold</label>
+            <span class="mono val" id="val-reid-thresh">0.68</span>
+          </div>
+          <input id="slider-reid-thresh" type="range" min="0.45" max="0.85" step="0.01" value="0.68" />
+        </div>
+      </section>
+
+      <!-- Detection Event Log -->
+      <section class="panel events-panel">
+        <div class="panel-header">
+          <span class="card-label">REAL-TIME DETECTION LOG</span>
+          <button id="btn-clear-log" class="btn-link" type="button">Clear</button>
+        </div>
+        <div id="event-log" class="event-log">
+          <div class="empty-state">Waiting for identity events...</div>
+        </div>
+      </section>
+
+      <!-- Enrollment & Registry Panel -->
+      <section class="panel registry-panel">
+        <div class="panel-header">
+          <span class="card-label">IDENTITY REGISTRY</span>
+          <span class="mono muted" id="registry-count">0 Enrolled</span>
+        </div>
+
+        <form id="enroll-form" class="enroll-form">
+          <input id="enroll-name" type="text" placeholder="Person name (e.g. Alice)" required />
+          <label class="file-drop" for="enroll-files">
+            <input id="enroll-files" type="file" accept="image/*" multiple />
+            <span id="file-label">Select multi-angle photos (optional for live capture)</span>
+          </label>
+          <div class="enroll-actions">
+            <button type="submit" class="btn btn-emerald">Upload &amp; Enroll</button>
+            <button id="btn-enroll-snapshot" type="button" class="btn btn-amber">Capture Live</button>
+          </div>
+        </form>
+
+        <div id="enroll-status" class="enroll-status hidden"></div>
+        <div id="conflict-banner" class="conflict-banner hidden">
+          <p id="conflict-text"></p>
+          <div class="conflict-btns">
+            <button id="btn-force-enroll" type="button" class="btn btn-crimson">Force Enroll</button>
+            <button id="btn-cancel-enroll" type="button" class="btn btn-ghost">Cancel</button>
+          </div>
+        </div>
+
+        <div id="registry-list" class="registry-list">
+          <div class="empty-state">No identities enrolled yet.</div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
