@@ -201,6 +201,7 @@ To minimize thermal load on fanless laptops (e.g., MacBook Air):
   - `perception.pose_model: "yolo11n-pose.pt"` (nano pose model)
   - `perception.imgsz: 480`
   - `source.width: 640`, `source.height: 480`
+- **Free T4 GPU Backend (Google Colab + Vercel):** Open [colab_backend.ipynb](https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb) in Google Colab (`Runtime -> Change runtime type -> T4 GPU`), click **Run all**, and open the `https://pose-id.vercel.app/?api=...trycloudflare.com` link it prints.
 - **Remote GPU Offloading (Vercel + Modal):** GitHub stores the source code only. To keep all heavy ML inference off your laptop:
   1. **Deploy the GPU Backend to Modal:**
      ```bash
