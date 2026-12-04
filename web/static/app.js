@@ -42,6 +42,8 @@
     btnCancelEnroll: document.getElementById("btn-cancel-enroll"),
   };
 
+  const DEFAULT_CLOUD_BACKEND = "https://saish-patil03--poseid-backend-fastapi-app.us-east.modal.run";
+
   function resolveInitialBackend() {
     const params = new URLSearchParams(window.location.search);
     const paramApi = params.get("api") || params.get("backend");
@@ -52,7 +54,11 @@
     }
     const stored = localStorage.getItem("poseid_api_base");
     if (stored) return stored.replace(/\/+$/, "");
-    return window.location.origin;
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".modal.run")) {
+      return window.location.origin;
+    }
+    return DEFAULT_CLOUD_BACKEND;
   }
 
   let apiBase = resolveInitialBackend();

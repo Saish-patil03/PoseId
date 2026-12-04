@@ -9,6 +9,7 @@ from pathlib import Path
 import modal
 
 APP_NAME = "poseid-backend"
+ROOT = Path(__file__).resolve().parent
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -20,9 +21,9 @@ image = (
         "torchvision>=0.16.0",
         "ultralytics>=8.3.0",
         "lap>=0.5.12",
-        "insightface>=0.7.3",
+        "insightface==1.0.1",
         "onnx>=1.15.0,<1.18.0",
-        "onnxruntime-gpu>=1.17.0",
+        "onnxruntime>=1.17.0",
         "faiss-cpu>=1.7.4",
         "pydantic>=2.5.0,<3.0.0",
         "PyYAML>=6.0.1",
@@ -34,10 +35,10 @@ image = (
         "websockets>=12.0",
     )
     .env({"POSEID_CLOUD_MODE": "1", "PYTHONPATH": "/app"})
-    .add_local_dir("src", "/app/src")
-    .add_local_dir("web", "/app/web")
-    .add_local_file("enroll.py", "/app/enroll.py")
-    .add_local_file("config.yaml", "/app/config.yaml")
+    .add_local_dir(str(ROOT / "src"), "/app/src")
+    .add_local_dir(str(ROOT / "web"), "/app/web")
+    .add_local_file(str(ROOT / "enroll.py"), "/app/enroll.py")
+    .add_local_file(str(ROOT / "config.yaml"), "/app/config.yaml")
 )
 
 app = modal.App(APP_NAME, image=image)
@@ -47,8 +48,13 @@ models_vol = modal.Volume.from_name("poseid-models", create_if_missing=True)
 insightface_vol = modal.Volume.from_name("poseid-insightface", create_if_missing=True)
 
 
+_GPU = os.environ.get("POSEID_MODAL_GPU") or None
+
+
 @app.function(
-    gpu="T4",
+    gpu=_GPU,
+    cpu=4.0,
+    memory=4096,
     volumes={
         "/app/data": data_vol,
         "/app/models": models_vol,

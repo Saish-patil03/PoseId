@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import logging
 import time
 import urllib.request
@@ -224,6 +225,23 @@ def _load_clean_state_dict(ckpt_path: Path) -> Dict[str, object]:
     return cleaned
 
 
+def _export_pytorch_to_onnx(model, dummy_input, onnx_output_path: Path) -> None:
+    """Export a PyTorch module to ONNX using legacy TorchScript exporter on PyTorch >=2.6."""
+    import torch
+
+    export_kwargs: Dict[str, Any] = {
+        "export_params": True,
+        "opset_version": 12,
+        "do_constant_folding": True,
+        "input_names": ["input"],
+        "output_names": ["embedding"],
+        "dynamic_axes": {"input": {0: "batch_size"}, "embedding": {0: "batch_size"}},
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+    torch.onnx.export(model, dummy_input, str(onnx_output_path), **export_kwargs)
+
+
 def export_osnet_to_onnx(
     onnx_output_path: Path,
     weights_dir: Path,
@@ -280,17 +298,7 @@ def export_osnet_to_onnx(
 
         h, w = input_size
         dummy = torch.randn(1, 3, h, w, dtype=torch.float32)
-        torch.onnx.export(
-            model,
-            dummy,
-            str(onnx_output_path),
-            export_params=True,
-            opset_version=12,
-            do_constant_folding=True,
-            input_names=["input"],
-            output_names=["embedding"],
-            dynamic_axes={"input": {0: "batch_size"}, "embedding": {0: "batch_size"}},
-        )
+        _export_pytorch_to_onnx(model, dummy, onnx_output_path)
         logger.info("Exported OSNet-x1.0 ONNX model to %s", onnx_output_path)
         return onnx_output_path.exists()
     except Exception as exc:
@@ -332,17 +340,7 @@ def export_resnet50_reid_fallback(
         model = ResNet50ReID().eval()
         h, w = input_size
         dummy = torch.randn(1, 3, h, w, dtype=torch.float32)
-        torch.onnx.export(
-            model,
-            dummy,
-            str(onnx_output_path),
-            export_params=True,
-            opset_version=12,
-            do_constant_folding=True,
-            input_names=["input"],
-            output_names=["embedding"],
-            dynamic_axes={"input": {0: "batch_size"}, "embedding": {0: "batch_size"}},
-        )
+        _export_pytorch_to_onnx(model, dummy, onnx_output_path)
         logger.info("Exported ResNet50-ReID fallback ONNX model to %s", onnx_output_path)
         return onnx_output_path.exists()
     except Exception as exc:
