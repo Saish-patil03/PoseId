@@ -37,6 +37,7 @@ from src import (
     PoseIDPipeline,
     PoseIDVisualizer,
     ThreadedVideoCapture,
+    bbox_iou,
     load_config,
 )
 
@@ -440,6 +441,26 @@ class PoseIDWebService:
             self.visualizer.show_debug = patch.show_debug
         return self.get_runtime_config()
 
+    def count_clean_faces_in_frame(self, frame: np.ndarray) -> int:
+        """Count distinct clean frontal faces visible in a frame before live snapshot enrollment."""
+        persons = self.pipeline.perception.detect_single(frame)
+        clean_boxes: List[Tuple[int, int, int, int]] = []
+        for person in persons:
+            q_res = self.pipeline.quality_gate.evaluate(frame, person.bbox, person.keypoints)
+            if not q_res.passed:
+                continue
+            face_res = self.pipeline.identity_engine.extract_face_embedding(
+                frame,
+                head_crop_roi=q_res.head_crop_roi,
+                quality_gate=self.pipeline.quality_gate,
+                expected_anchors=q_res.face_anchors,
+            )
+            if face_res is None:
+                continue
+            if not any(bbox_iou(face_res.face_bbox, existing) >= 0.35 for existing in clean_boxes):
+                clean_boxes.append(face_res.face_bbox)
+        return len(clean_boxes)
+
     def enroll_images(
         self,
         name: str,
@@ -634,6 +655,15 @@ def create_app(
             raw_frame = None if service._latest_raw_frame is None else service._latest_raw_frame.copy()
         if raw_frame is None:
             raise HTTPException(status_code=503, detail="No live video frame available yet.")
+        clean_face_count = await asyncio.to_thread(service.count_clean_faces_in_frame, raw_frame)
+        if clean_face_count > 1:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{clean_face_count} people visible in Capture Live frame. "
+                    "Keep only the person being enrolled in frame, or use Upload & Enroll with solo photos."
+                ),
+            )
         status_code, body = service.enroll_images(
             name=payload.name,
             images=[raw_frame],

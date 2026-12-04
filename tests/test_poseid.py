@@ -392,6 +392,112 @@ class TestPoseIDCore(unittest.TestCase):
             self.assertEqual(step.decisions[2].label, "Unknown")
             reg.close()
 
+    def test_locked_track_revokes_on_person_takeover(self) -> None:
+        from src.config import IdentityConfig, MatcherConfig, RegistryConfig
+        from src.matcher import STATE_LOCKED, STATE_UNKNOWN, IdentityMatcher
+        from src.registry import EmbeddingRegistry
+
+        rng = np.random.default_rng(77)
+        alice = rng.standard_normal(512).astype(np.float32)
+        alice /= np.linalg.norm(alice)
+        bob = rng.standard_normal(512).astype(np.float32)
+        bob -= np.dot(bob, alice) * alice
+        bob /= np.linalg.norm(bob)
+        stranger = rng.standard_normal(512).astype(np.float32)
+        stranger -= np.dot(stranger, alice) * alice
+        stranger -= np.dot(stranger, bob) * bob
+        stranger /= np.linalg.norm(stranger)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = EmbeddingRegistry(RegistryConfig(db_path=str(Path(tmp) / "t.db"), index_path=str(Path(tmp) / "t.faiss")))
+            reg.register_person("Alice", np.stack([alice, alice], axis=0))
+            reg.register_person("Bob", np.stack([bob, bob], axis=0))
+            matcher = IdentityMatcher(reg, MatcherConfig(), IdentityConfig(reverify_interval=20))
+
+            # Lock Track 1 as Alice
+            for f in range(3):
+                matcher.begin_frame([1], f)
+                d = matcher.submit_face_observation(1, f, alice)
+            self.assertEqual(d.state, STATE_LOCKED)
+            self.assertEqual(d.label, "Alice")
+
+            # Stranger replaces Alice on same Track 1 at next reverify frame (22)
+            # First mismatch triggers consecutive reverify (no 20-frame sleep!) and revokes after 4 mismatches
+            matcher.begin_frame([1], 22)
+            self.assertTrue(matcher.should_run_face(1, 22))
+            matcher.submit_face_observation(1, 22, stranger)
+            self.assertTrue(matcher.should_run_face(1, 23))  # Immediate accelerated reverify!
+            for f in range(23, 26):
+                matcher.begin_frame([1], f)
+                d = matcher.submit_face_observation(1, f, stranger)
+            self.assertEqual(d.state, STATE_UNKNOWN)
+            self.assertEqual(d.label, "Unknown")
+
+            # Lock Track 2 as Alice, then Bob steps into Track 2 -> must switch cleanly to Bob
+            for f in range(30, 33):
+                matcher.begin_frame([2], f)
+                matcher.submit_face_observation(2, f, alice)
+            matcher.begin_frame([2], 52)
+            for f in range(52, 56):
+                matcher.begin_frame([2], f)
+                d_bob = matcher.submit_face_observation(2, f, bob)
+            self.assertEqual(d_bob.state, STATE_LOCKED)
+            self.assertEqual(d_bob.label, "Bob")
+            reg.close()
+
+    def test_count_clean_faces_in_frame_guard(self) -> None:
+        from types import SimpleNamespace
+        from src import PoseIDPipeline, PoseIDConfig
+        from src.identity_engine import FaceExtractionResult
+        from src.perception import TrackedPerson
+        from src.quality_gate import QualityGate
+        from src.registry import EmbeddingRegistry
+        from web.server import PoseIDWebService
+
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        for y in range(40, 240, 4):
+            for x in range(40, 600, 4):
+                if ((x + y) // 4) % 2 == 0:
+                    frame[y:y + 4, x:x + 4] = 255
+
+        def make_kps(cx: float, cy: float) -> np.ndarray:
+            kps = np.zeros((17, 3), dtype=np.float32)
+            kps[0] = [cx, cy + 15, 0.95]
+            kps[1] = [cx + 22, cy - 8, 0.95]
+            kps[2] = [cx - 22, cy - 8, 0.95]
+            return kps
+
+        p1 = TrackedPerson(1, np.array([60, 40, 300, 450], np.float32), 0.9, make_kps(180, 125))
+        p2 = TrackedPerson(2, np.array([340, 40, 580, 450], np.float32), 0.9, make_kps(460, 125))
+        emb = np.ones(512, dtype=np.float32) / float(np.sqrt(512.0))
+
+        svc = PoseIDWebService.__new__(PoseIDWebService)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = PoseIDConfig()
+            cfg.registry.db_path = str(Path(tmp) / "w.db")
+            cfg.registry.index_path = str(Path(tmp) / "w.faiss")
+            fake_perc = SimpleNamespace(detect_single=lambda _f: [p1, p2], device="cpu")
+            fake_eng = SimpleNamespace(
+                reid_backbone_name="osnet_x1_0",
+                extract_face_embedding=lambda _f, head_crop_roi=None, quality_gate=None, expected_anchors=None: FaceExtractionResult(
+                    emb,
+                    (120, 70, 240, 210) if expected_anchors[0][0] < 320 else (400, 70, 520, 210),
+                    np.zeros((5, 2), np.float32),
+                    0.95,
+                    1.0,
+                ),
+            )
+            reg = EmbeddingRegistry(cfg.registry)
+            svc.pipeline = PoseIDPipeline(
+                cfg,
+                perception=fake_perc,
+                quality_gate=QualityGate(cfg.quality_gate),
+                identity_engine=fake_eng,
+                registry=reg,
+            )
+            self.assertEqual(svc.count_clean_faces_in_frame(frame), 2)
+            reg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

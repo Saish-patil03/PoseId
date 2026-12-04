@@ -68,6 +68,7 @@ class _TrackMemory:
     locked_confidence: float = 0.0
     locked_via_face: bool = False
     frontal_face_rejected_unknown: bool = False
+    reverify_mismatch_streak: int = 0
     last_face_check_frame: int = -10_000_000
     last_reid_frame: int = -10_000_000
     last_seen_frame: int = 0
@@ -151,6 +152,7 @@ class IdentityMatcher:
                     tm.locked_name = None
                     tm.locked_confidence = 0.0
                     tm.locked_via_face = False
+                    tm.reverify_mismatch_streak = 0
                     tm.vote_window.clear()
                     tm.last_face_check_frame = -10_000_000
 
@@ -254,6 +256,8 @@ class IdentityMatcher:
         with self._lock:
             tm = self._get_or_create_track(track_id, frame_idx)
             if tm.locked_via_face:
+                if tm.reverify_mismatch_streak > 0:
+                    return True
                 return (frame_idx - tm.last_face_check_frame) >= self.reverify_interval
             if tm.state == STATE_UNKNOWN:
                 return (frame_idx - tm.last_face_check_frame) >= max(5, self.reverify_interval // 2)
@@ -375,33 +379,72 @@ class IdentityMatcher:
                         tm.locked_confidence = match.sim_1
                         tm.last_modality = MODALITY_FACE
             else:
-                # Already face-locked: enforce hysteresis before overwriting identity
-                if (
-                    top_pid is not None
-                    and top_pid != tm.locked_person_id
-                    and top_votes >= self.cfg.overwrite_min_votes
-                    and top_mean_sim >= self.cfg.overwrite_min_similarity
-                ):
-                    logger.info(
-                        "Track %d identity overwrite: %s -> %s (votes=%d/%d, sim=%.3f)",
-                        track_id,
-                        tm.locked_name,
-                        pid_names.get(top_pid, top_pid),
-                        top_votes,
-                        len(tm.vote_window),
-                        top_mean_sim,
-                    )
-                    tm.locked_person_id = top_pid
-                    tm.locked_name = pid_names.get(top_pid, top_pid)
-                    tm.locked_confidence = top_mean_sim
-                    tm.frontal_face_rejected_unknown = False
-                elif match.matched and match.person_id == tm.locked_person_id:
+                # Already face-locked: enforce hysteresis, accelerate re-check on mismatch,
+                # and revoke stale lock if sustained clean frontal checks reject the locked person
+                if match.matched and vote_pid == tm.locked_person_id:
+                    tm.reverify_mismatch_streak = 0
                     tm.locked_confidence = float(0.6 * tm.locked_confidence + 0.4 * match.sim_1)
                     tm.frontal_face_rejected_unknown = False
+                    tm.state = STATE_LOCKED
+                    tm.last_modality = MODALITY_FACE
+                else:
+                    tm.reverify_mismatch_streak += 1
+                    if (
+                        top_pid is not None
+                        and top_pid != tm.locked_person_id
+                        and top_votes >= self.cfg.overwrite_min_votes
+                        and top_mean_sim >= self.cfg.overwrite_min_similarity
+                    ):
+                        logger.info(
+                            "Track %d identity overwrite: %s -> %s (votes=%d/%d, sim=%.3f)",
+                            track_id,
+                            tm.locked_name,
+                            pid_names.get(top_pid, top_pid),
+                            top_votes,
+                            len(tm.vote_window),
+                            top_mean_sim,
+                        )
+                        tm.locked_person_id = top_pid
+                        tm.locked_name = pid_names.get(top_pid, top_pid)
+                        tm.locked_confidence = top_mean_sim
+                        tm.frontal_face_rejected_unknown = False
+                        tm.reverify_mismatch_streak = 0
+                        tm.state = STATE_LOCKED
+                        tm.last_modality = MODALITY_FACE
+                    elif tm.reverify_mismatch_streak >= self.cfg.overwrite_min_votes:
+                        logger.info(
+                            "Track %d identity revoked from %s after %d consecutive mismatches",
+                            track_id,
+                            tm.locked_name,
+                            tm.reverify_mismatch_streak,
+                        )
+                        tm.locked_via_face = False
+                        tm.locked_person_id = None
+                        tm.reverify_mismatch_streak = 0
+                        if top_pid is not None and top_pid != prev_pid and top_votes >= self.cfg.min_votes_to_lock:
+                            tm.state = STATE_LOCKED
+                            tm.locked_person_id = top_pid
+                            tm.locked_name = pid_names.get(top_pid, top_pid)
+                            tm.locked_confidence = top_mean_sim
+                            tm.locked_via_face = True
+                            tm.frontal_face_rejected_unknown = False
+                            tm.last_modality = MODALITY_FACE
+                        elif unknown_votes >= self.cfg.min_votes_to_lock:
+                            tm.state = STATE_UNKNOWN
+                            tm.locked_name = "Unknown"
+                            tm.locked_confidence = match.sim_1
+                            tm.frontal_face_rejected_unknown = True
+                            tm.last_modality = MODALITY_FACE
+                        else:
+                            tm.state = STATE_VERIFYING
+                            tm.locked_name = None
+                            tm.locked_confidence = match.sim_1
+                            tm.last_modality = MODALITY_FACE
+                    else:
+                        tm.state = STATE_LOCKED
+                        tm.last_modality = MODALITY_FACE
 
-                tm.state = STATE_LOCKED
-                tm.last_modality = MODALITY_FACE
-                if tm.locked_person_id is not None and tm.locked_person_id in self._session_reid:
+                if tm.state == STATE_LOCKED and tm.locked_person_id is not None and tm.locked_person_id in self._session_reid:
                     self._session_reid[tm.locked_person_id].last_seen_ts = ts
 
             votes_shown = top_votes if tm.locked_person_id == top_pid else pid_counts.get(tm.locked_person_id or "", 0)
@@ -514,6 +557,7 @@ class IdentityMatcher:
                     loser.locked_person_id = None
                     loser.locked_confidence = 0.0
                     loser.locked_via_face = False
+                    loser.reverify_mismatch_streak = 0
                     loser.last_face_check_frame = -10_000_000
                     if loser.frontal_face_rejected_unknown or unknown_votes >= self.cfg.min_votes_to_lock:
                         loser.state = STATE_UNKNOWN

@@ -390,6 +390,7 @@ def _evaluate_video(
                             pkt.frame,
                             head_crop_roi=q_res.head_crop_roi,
                             quality_gate=pipeline.quality_gate,
+                            expected_anchors=q_res.face_anchors,
                         )
                         if face_res is not None:
                             scores = pipeline.registry.search_top_persons(face_res.embedding)

@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 
-def _bbox_iou(box_a: Sequence[float] | np.ndarray, box_b: Sequence[float] | np.ndarray) -> float:
+def bbox_iou(box_a: Sequence[float] | np.ndarray, box_b: Sequence[float] | np.ndarray) -> float:
     ax1, ay1, ax2, ay2 = float(box_a[0]), float(box_a[1]), float(box_a[2]), float(box_a[3])
     bx1, by1, bx2, by2 = float(box_b[0]), float(box_b[1]), float(box_b[2]), float(box_b[3])
     ix1 = max(ax1, bx1)
@@ -61,6 +61,7 @@ __all__ = [
     "ThreadedVideoCapture",
     "TrackDecision",
     "TrackedPerson",
+    "bbox_iou",
     "load_config",
 ]
 
@@ -145,7 +146,7 @@ class PoseIDPipeline:
                     quality_gate=self.quality_gate,
                     expected_anchors=q_res.face_anchors,
                 )
-                if face_res is not None and any(_bbox_iou(face_res.face_bbox, used) >= 0.35 for used in used_face_boxes):
+                if face_res is not None and any(bbox_iou(face_res.face_bbox, used) >= 0.35 for used in used_face_boxes):
                     face_res = None
                 if face_res is not None:
                     used_face_boxes.append(face_res.face_bbox)
@@ -170,7 +171,7 @@ class PoseIDPipeline:
             max_body_overlap = 0.0
             for j, other in enumerate(perc.tracks):
                 if j != idx_trk:
-                    max_body_overlap = max(max_body_overlap, _bbox_iou(trk.bbox, other.bbox))
+                    max_body_overlap = max(max_body_overlap, bbox_iou(trk.bbox, other.bbox))
 
             if max_body_overlap <= 0.30 and self.matcher.should_run_reid(trk.track_id, frame_idx, q_res.passed):
                 reid_res = self.identity_engine.extract_body_reid(frame, trk.bbox)
