@@ -67,6 +67,7 @@ def extract_clean_face_from_image(
                     frame,
                     head_crop_roi=q_res.head_crop_roi,
                     quality_gate=quality_gate,
+                    expected_anchors=q_res.face_anchors,
                 )
                 if face_res is not None:
                     return face_res, (face_res.quality or q_res)

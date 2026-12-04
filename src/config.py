@@ -75,8 +75,8 @@ class IdentityConfig(BaseModel):
 class MatcherConfig(BaseModel):
     face_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     margin_delta: float = Field(default=0.08, ge=0.0, le=1.0)
-    reid_threshold: float = Field(default=0.68, ge=0.0, le=1.0)
-    reid_margin_delta: float = Field(default=0.06, ge=0.0, le=1.0)
+    reid_threshold: float = Field(default=0.76, ge=0.0, le=1.0)
+    reid_margin_delta: float = Field(default=0.08, ge=0.0, le=1.0)
     voting_window: int = Field(default=5, ge=1)
     min_votes_to_lock: int = Field(default=3, ge=1)
     overwrite_min_votes: int = Field(default=4, ge=1)

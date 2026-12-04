@@ -197,6 +197,201 @@ class TestPoseIDCore(unittest.TestCase):
         # At 0.70, g2 (0.58) is falsely rejected -> FRR == 0.5
         self.assertAlmostEqual(sweep[2].frr, 0.5)
 
+    def test_covisible_multi_person_uniqueness_and_reid_isolation(self) -> None:
+        from src.config import IdentityConfig, MatcherConfig, RegistryConfig
+        from src.matcher import STATE_LOCKED, STATE_UNKNOWN, IdentityMatcher
+        from src.registry import EmbeddingRegistry
+
+        rng = np.random.default_rng(42)
+        saish_vec = rng.standard_normal(512).astype(np.float32)
+        saish_vec /= np.linalg.norm(saish_vec)
+        other_vec = rng.standard_normal(512).astype(np.float32)
+        other_vec -= np.dot(other_vec, saish_vec) * saish_vec
+        other_vec /= np.linalg.norm(other_vec)
+
+        # Lookalike sibling vector that still scores ~0.68 cosine similarity against Saish
+        lookalike = 0.68 * saish_vec + float(np.sqrt(1.0 - 0.68 ** 2)) * other_vec
+        lookalike /= np.linalg.norm(lookalike)
+        body_vec = rng.standard_normal(512).astype(np.float32)
+        body_vec /= np.linalg.norm(body_vec)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = EmbeddingRegistry(RegistryConfig(db_path=str(Path(tmp) / "p.db"), index_path=str(Path(tmp) / "e.faiss")))
+            saish = reg.register_person("Saish", np.stack([saish_vec, saish_vec], axis=0))
+            matcher = IdentityMatcher(reg, MatcherConfig(), IdentityConfig(reverify_interval=20))
+
+            # Frame 0..2: Track 1 locks Saish cleanly (sim ~ 1.0) and caches body Re-ID
+            for f in range(3):
+                matcher.begin_frame([1], f)
+                d1 = matcher.submit_face_observation(1, f, saish_vec)
+            self.assertEqual(d1.state, STATE_LOCKED)
+            self.assertEqual(d1.label, "Saish")
+            matcher.submit_body_reid(1, 2, body_vec)
+
+            # Frame 5: Track 1 and Track 2 are BOTH in the frame; Track 2 has identical body vector
+            matcher.begin_frame([1, 2], 5)
+            self.assertFalse(matcher.should_run_reid(2, 5, quality_passed=False))
+            self.assertIsNone(matcher.submit_body_reid(2, 5, body_vec))
+
+            # Track 2 submits lookalike face (~0.68 < 1.0) while Track 1 is co-visible holding Saish
+            for f in range(6, 9):
+                matcher.begin_frame([1, 2], f)
+                d2 = matcher.submit_face_observation(2, f, lookalike)
+            self.assertEqual(d2.state, STATE_UNKNOWN)
+            self.assertNotEqual(d2.label, "Saish")
+
+            # Simultaneous conflict resolution must guarantee <= 1 locked track per person_id
+            matcher._tracks[4] = matcher._get_or_create_track(4, 10)
+            matcher.begin_frame([1, 4], 10)
+            for _ in range(3):
+                matcher._tracks[4].vote_window.append((saish.person_id, "Saish", 0.62))
+            matcher._tracks[4].state = STATE_LOCKED
+            matcher._tracks[4].locked_person_id = saish.person_id
+            matcher._tracks[4].locked_name = "Saish"
+            matcher._tracks[4].locked_confidence = 0.62
+            matcher._tracks[4].locked_via_face = True
+
+            decisions = {
+                1: matcher.get_track_decision(1, 10),
+                4: matcher.get_track_decision(4, 10),
+            }
+            resolved = matcher.resolve_frame_conflicts([1, 4], 10, decisions)
+            self.assertEqual(resolved[1].state, STATE_LOCKED)
+            self.assertEqual(resolved[1].label, "Saish")
+            self.assertNotEqual(resolved[4].state, STATE_LOCKED)
+
+            # Once Track 1 exits frame (frame 20), Re-ID cleanly recovers Saish on solo Track 5
+            matcher.begin_frame([5], 20)
+            self.assertTrue(matcher.should_run_reid(5, 20, quality_passed=False))
+            d5 = matcher.submit_body_reid(5, 20, body_vec)
+            self.assertIsNotNone(d5)
+            assert d5 is not None
+            self.assertEqual(d5.label, "Saish")
+            reg.close()
+
+    def test_neighbor_face_rejected_by_expected_anchors(self) -> None:
+        from types import SimpleNamespace
+        from src.config import PoseIDConfig
+        from src.identity_engine import IdentityEngine
+
+        rng = np.random.default_rng(9)
+        emb_neighbor = rng.standard_normal(512).astype(np.float32)
+        emb_neighbor /= np.linalg.norm(emb_neighbor)
+        emb_owner = rng.standard_normal(512).astype(np.float32)
+        emb_owner /= np.linalg.norm(emb_owner)
+
+        neighbor_face = SimpleNamespace(
+            bbox=np.array([15.0, 35.0, 135.0, 185.0], dtype=np.float32),
+            det_score=0.99,
+            normed_embedding=emb_neighbor,
+            kps=None,
+        )
+        owner_face = SimpleNamespace(
+            bbox=np.array([175.0, 50.0, 265.0, 160.0], dtype=np.float32),
+            det_score=0.78,
+            normed_embedding=emb_owner,
+            kps=None,
+        )
+
+        engine = IdentityEngine.__new__(IdentityEngine)
+        engine.cfg = PoseIDConfig()
+        engine.rec_model = None
+
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        anchors_p2 = [(220.0, 108.0), (235.0, 88.0), (205.0, 88.0)]
+
+        # Case 1: Both faces inside crop -> must select smaller owned face matching anchors, never bigger neighbor
+        engine.face_app = SimpleNamespace(get=lambda _img: [neighbor_face, owner_face])
+        res = engine.extract_face_embedding(frame, head_crop_roi=(0, 0, 320, 240), quality_gate=None, expected_anchors=anchors_p2)
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res.face_bbox, (175, 50, 265, 160))
+        self.assertTrue(np.allclose(res.embedding, emb_owner, atol=1e-5))
+
+        # Case 2: Only neighbor's face inside crop -> must return None (never assign neighbor's face)
+        engine.face_app = SimpleNamespace(get=lambda _img: [neighbor_face])
+        res_none = engine.extract_face_embedding(frame, head_crop_roi=(0, 0, 320, 240), quality_gate=None, expected_anchors=anchors_p2)
+        self.assertIsNone(res_none)
+
+    def test_pipeline_two_person_process_frame_never_clones_identity(self) -> None:
+        from types import SimpleNamespace
+        from src import PoseIDPipeline, STATE_LOCKED, STATE_UNKNOWN
+        from src.config import PoseIDConfig
+        from src.identity_engine import BodyReIDResult, FaceExtractionResult
+        from src.perception import PerceptionResult, TrackedPerson
+        from src.quality_gate import QualityGate
+        from src.registry import EmbeddingRegistry
+
+        rng = np.random.default_rng(123)
+        saish_emb = rng.standard_normal(512).astype(np.float32)
+        saish_emb /= np.linalg.norm(saish_emb)
+        friend_emb = rng.standard_normal(512).astype(np.float32)
+        friend_emb -= np.dot(friend_emb, saish_emb) * saish_emb
+        friend_emb /= np.linalg.norm(friend_emb)
+        shared_body_emb = rng.standard_normal(512).astype(np.float32)
+        shared_body_emb /= np.linalg.norm(shared_body_emb)
+
+        # Sharp synthetic frame with textured faces on left (Track 1) and right (Track 2)
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        for y in range(40, 240, 4):
+            for x in range(40, 600, 4):
+                if ((x + y) // 4) % 2 == 0:
+                    frame[y:y + 4, x:x + 4] = 255
+
+        def make_kps(cx: float, cy: float) -> np.ndarray:
+            kps = np.zeros((17, 3), dtype=np.float32)
+            kps[0] = [cx, cy + 15, 0.95]
+            kps[1] = [cx + 22, cy - 8, 0.95]
+            kps[2] = [cx - 22, cy - 8, 0.95]
+            kps[3] = [cx + 46, cy + 2, 0.95]
+            kps[4] = [cx - 46, cy + 2, 0.95]
+            return kps
+
+        # Put Track 2 (unenrolled friend) FIRST and Track 1 (Saish) SECOND to also test ordering
+        t2 = TrackedPerson(track_id=2, bbox=np.array([340, 40, 580, 450], np.float32), confidence=0.92, keypoints=make_kps(460, 125))
+        t1 = TrackedPerson(track_id=1, bbox=np.array([60, 40, 300, 450], np.float32), confidence=0.91, keypoints=make_kps(180, 125))
+
+        class _FakePerception:
+            device = "cpu"
+            def process_frame(self, frame, frame_idx=0, timestamp=None, capture_ms=0.0):
+                return PerceptionResult(frame=frame, frame_idx=frame_idx, timestamp=timestamp or 0.0, tracks=[t2, t1], pose_ms=1.0)
+
+        class _FakeIdentityEngine:
+            reid_backbone_name = "osnet_x1_0"
+            def extract_face_embedding(self, frame, head_crop_roi=None, quality_gate=None, expected_anchors=None):
+                acx = float(np.mean([p[0] for p in expected_anchors])) if expected_anchors else 0.0
+                if acx < 320:
+                    return FaceExtractionResult(embedding=saish_emb, face_bbox=(120, 70, 240, 210), kps5=np.zeros((5, 2), np.float32), det_score=0.95, face_ms=1.0)
+                return FaceExtractionResult(embedding=friend_emb, face_bbox=(400, 70, 520, 210), kps5=np.zeros((5, 2), np.float32), det_score=0.95, face_ms=1.0)
+
+            def extract_body_reid(self, frame, person_bbox):
+                return BodyReIDResult(embedding=shared_body_emb, reid_ms=1.0, backbone="osnet_x1_0")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = PoseIDConfig()
+            cfg.registry.db_path = str(Path(tmp) / "pipe.db")
+            cfg.registry.index_path = str(Path(tmp) / "pipe.faiss")
+            reg = EmbeddingRegistry(cfg.registry)
+            reg.register_person("Saish", np.stack([saish_emb, saish_emb], axis=0))
+
+            pipe = PoseIDPipeline(
+                cfg=cfg,
+                perception=_FakePerception(),
+                quality_gate=QualityGate(cfg.quality_gate),
+                identity_engine=_FakeIdentityEngine(),
+                registry=reg,
+            )
+
+            step = None
+            for f in range(4):
+                step = pipe.process_frame(frame, frame_idx=f, timestamp=100.0 + f * 0.1)
+            assert step is not None
+            self.assertEqual(step.decisions[1].state, STATE_LOCKED)
+            self.assertEqual(step.decisions[1].label, "Saish")
+            self.assertEqual(step.decisions[2].state, STATE_UNKNOWN)
+            self.assertEqual(step.decisions[2].label, "Unknown")
+            reg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

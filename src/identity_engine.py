@@ -9,7 +9,7 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -460,8 +460,9 @@ class IdentityEngine:
         frame: np.ndarray,
         head_crop_roi: Optional[Tuple[int, int, int, int]] = None,
         quality_gate: Optional[QualityGate] = None,
+        expected_anchors: Optional[Sequence[Tuple[float, float]]] = None,
     ) -> Optional[FaceExtractionResult]:
-        """Detect face, apply 5-point affine alignment, and extract L2-normalized 512-D ArcFace vector."""
+        """Detect face, verify landmark ownership, align 5-pt crop, and extract 512-D ArcFace vector."""
         t0 = time.perf_counter()
         if frame is None or frame.size == 0:
             return None
@@ -485,21 +486,56 @@ class IdentityEngine:
         if not faces:
             return None
 
-        # Choose the face closest to crop center weighted by detection confidence
-        crop_cx = search_img.shape[1] * 0.5
-        crop_cy = search_img.shape[0] * 0.5
-        crop_diag = max(float(np.hypot(search_img.shape[1], search_img.shape[0])), 1.0)
+        if expected_anchors:
+            anchors_arr = np.asarray(expected_anchors, dtype=np.float32).reshape(-1, 2)
+            anchor_cx = float(np.mean(anchors_arr[:, 0]))
+            anchor_cy = float(np.mean(anchors_arr[:, 1]))
+            required_inside = max(1, len(anchors_arr) - 1)
 
-        def _score_face(f) -> float:
-            bx1, by1, bx2, by2 = f.bbox[:4]
-            fcx = 0.5 * (bx1 + bx2)
-            fcy = 0.5 * (by1 + by2)
-            dist_norm = float(np.hypot(fcx - crop_cx, fcy - crop_cy)) / crop_diag
-            area_bonus = min(1.0, ((bx2 - bx1) * (by2 - by1)) / max(search_img.shape[0] * search_img.shape[1], 1))
-            det_s = float(getattr(f, "det_score", 0.5))
-            return det_s + 0.35 * area_bonus - 0.8 * dist_norm
+            owned: List[Tuple[float, Any]] = []
+            for f in faces:
+                fb = f.bbox.astype(np.float32)
+                fx1 = float(fb[0] + offset_x)
+                fy1 = float(fb[1] + offset_y)
+                fx2 = float(fb[2] + offset_x)
+                fy2 = float(fb[3] + offset_y)
+                fw = max(fx2 - fx1, 1.0)
+                fh = max(fy2 - fy1, 1.0)
+                mx = 0.18 * fw
+                my = 0.18 * fh
+                inside = int(
+                    sum(
+                        1
+                        for ax, ay in anchors_arr
+                        if (fx1 - mx <= ax <= fx2 + mx) and (fy1 - my <= ay <= fy2 + my)
+                    )
+                )
+                fcx = 0.5 * (fx1 + fx2)
+                fcy = 0.5 * (fy1 + fy2)
+                dist_norm = float(np.hypot(fcx - anchor_cx, fcy - anchor_cy)) / max(fw, fh)
+                if inside >= required_inside and dist_norm <= 0.45:
+                    det_s = float(getattr(f, "det_score", 0.5))
+                    owned.append((0.35 * det_s - 1.2 * dist_norm, f))
 
-        best_face = max(faces, key=_score_face)
+            if not owned:
+                return None
+            best_face = max(owned, key=lambda item: item[0])[1]
+        else:
+            # Choose the face closest to crop center weighted by detection confidence
+            crop_cx = search_img.shape[1] * 0.5
+            crop_cy = search_img.shape[0] * 0.5
+            crop_diag = max(float(np.hypot(search_img.shape[1], search_img.shape[0])), 1.0)
+
+            def _score_face(f) -> float:
+                bx1, by1, bx2, by2 = f.bbox[:4]
+                fcx = 0.5 * (bx1 + bx2)
+                fcy = 0.5 * (by1 + by2)
+                dist_norm = float(np.hypot(fcx - crop_cx, fcy - crop_cy)) / crop_diag
+                area_bonus = min(1.0, ((bx2 - bx1) * (by2 - by1)) / max(search_img.shape[0] * search_img.shape[1], 1))
+                det_s = float(getattr(f, "det_score", 0.5))
+                return det_s + 0.35 * area_bonus - 0.8 * dist_norm
+
+            best_face = max(faces, key=_score_face)
         fb = best_face.bbox.astype(np.float32)
         fx1 = int(round(fb[0] + offset_x))
         fy1 = int(round(fb[1] + offset_y))

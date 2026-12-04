@@ -81,7 +81,7 @@
   let configState = {
     face_threshold: 0.55,
     margin_delta: 0.08,
-    reid_threshold: 0.68,
+    reid_threshold: 0.76,
     show_skeleton: true,
     show_debug: true,
   };

@@ -4,9 +4,25 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+
+def _bbox_iou(box_a: Sequence[float] | np.ndarray, box_b: Sequence[float] | np.ndarray) -> float:
+    ax1, ay1, ax2, ay2 = float(box_a[0]), float(box_a[1]), float(box_a[2]), float(box_a[3])
+    bx1, by1, bx2, by2 = float(box_b[0]), float(box_b[1]), float(box_b[2]), float(box_b[3])
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_a = max(ax2 - ax1, 0.0) * max(ay2 - ay1, 0.0)
+    area_b = max(bx2 - bx1, 0.0) * max(by2 - by1, 0.0)
+    union = area_a + area_b - inter
+    return (inter / union) if union > 1e-6 else 0.0
 
 from src.config import PoseIDConfig, load_config
 from src.identity_engine import BodyReIDResult, FaceExtractionResult, IdentityEngine
@@ -106,14 +122,16 @@ class PoseIDPipeline:
             timestamp=ts,
             capture_ms=capture_ms,
         )
-        self.matcher.prune_stale_tracks(frame_idx, now_ts=ts)
+        active_track_ids = [trk.track_id for trk in perc.tracks]
+        self.matcher.begin_frame(active_track_ids, frame_idx, now_ts=ts)
 
         decisions: Dict[int, TrackDecision] = {}
+        used_face_boxes: List[Tuple[int, int, int, int]] = []
         total_gate_ms = 0.0
         total_face_ms = 0.0
         total_reid_ms = 0.0
 
-        for trk in perc.tracks:
+        for idx_trk, trk in enumerate(perc.tracks):
             q_res = self.quality_gate.evaluate(frame, trk.bbox, trk.keypoints)
             total_gate_ms += q_res.gate_ms
 
@@ -125,8 +143,12 @@ class PoseIDPipeline:
                     frame,
                     head_crop_roi=q_res.head_crop_roi,
                     quality_gate=self.quality_gate,
+                    expected_anchors=q_res.face_anchors,
                 )
+                if face_res is not None and any(_bbox_iou(face_res.face_bbox, used) >= 0.35 for used in used_face_boxes):
+                    face_res = None
                 if face_res is not None:
+                    used_face_boxes.append(face_res.face_bbox)
                     total_face_ms += face_res.face_ms
                     decision = self.matcher.submit_face_observation(
                         track_id=trk.track_id,
@@ -145,7 +167,12 @@ class PoseIDPipeline:
                     quality=q_res,
                 )
 
-            if self.matcher.should_run_reid(trk.track_id, frame_idx, q_res.passed):
+            max_body_overlap = 0.0
+            for j, other in enumerate(perc.tracks):
+                if j != idx_trk:
+                    max_body_overlap = max(max_body_overlap, _bbox_iou(trk.bbox, other.bbox))
+
+            if max_body_overlap <= 0.30 and self.matcher.should_run_reid(trk.track_id, frame_idx, q_res.passed):
                 reid_res = self.identity_engine.extract_body_reid(frame, trk.bbox)
                 if reid_res is not None:
                     total_reid_ms += reid_res.reid_ms
@@ -160,6 +187,8 @@ class PoseIDPipeline:
                         decision = reid_decision
 
             decisions[trk.track_id] = decision
+
+        decisions = self.matcher.resolve_frame_conflicts(active_track_ids, frame_idx, decisions)
 
         proc_ms = (time.perf_counter() - step_t0) * 1000.0
         now_wall = time.perf_counter()

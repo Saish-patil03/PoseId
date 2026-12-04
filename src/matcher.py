@@ -7,7 +7,7 @@ import threading
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -160,6 +160,34 @@ class IdentityMatcher:
             self._tracks.clear()
             self._session_reid.clear()
 
+    def begin_frame(self, active_track_ids: Sequence[int], frame_idx: int, now_ts: Optional[float] = None) -> None:
+        """Mark all tracks co-visible in the current frame and prune expired entries."""
+        with self._lock:
+            for tid in active_track_ids:
+                self._get_or_create_track(tid, frame_idx)
+        self.prune_stale_tracks(frame_idx, now_ts=now_ts)
+
+    def _co_visible_claimed_pids(
+        self,
+        exclude_track_id: int,
+        frame_idx: int,
+        face_only: bool = False,
+    ) -> Dict[str, Tuple[int, float, int]]:
+        """Return person_ids currently locked on other tracks in the same frame."""
+        claimed: Dict[str, Tuple[int, float, int]] = {}
+        for tid, other in self._tracks.items():
+            if tid == exclude_track_id or other.last_seen_frame != frame_idx:
+                continue
+            if other.state != STATE_LOCKED or other.locked_person_id is None:
+                continue
+            if face_only and not other.locked_via_face:
+                continue
+            pid = other.locked_person_id
+            rank = (1 if other.locked_via_face else 0, float(other.locked_confidence), -tid)
+            if pid not in claimed or rank > claimed[pid]:
+                claimed[pid] = rank
+        return claimed
+
     def _get_or_create_track(self, track_id: int, frame_idx: int) -> _TrackMemory:
         tm = self._tracks.get(track_id)
         if tm is None:
@@ -241,9 +269,12 @@ class IdentityMatcher:
                     return True
                 return quality_passed and (frame_idx - tm.last_reid_frame) >= self.reverify_interval
 
-            # Track is not face-locked: allow Re-ID fallback only if session memory is populated
-            # and we haven't already firmly rejected this frontal face as Unknown
+            # Track is not face-locked: allow Re-ID fallback only if session memory has
+            # an identity not already co-visible on another track in this frame
             if not self._session_reid or tm.frontal_face_rejected_unknown:
+                return False
+            claimed = self._co_visible_claimed_pids(track_id, frame_idx)
+            if not any(pid not in claimed for pid in self._session_reid):
                 return False
             if tm.state == STATE_LOCKED and (frame_idx - tm.last_reid_frame) < max(5, self.reverify_interval // 2):
                 return False
@@ -275,7 +306,16 @@ class IdentityMatcher:
                 tm.kps5 = kps5
 
             match = self.match_face_once(face_embedding)
-            tm.vote_window.append((match.person_id, match.name, match.sim_1))
+            vote_pid = match.person_id
+            vote_name = match.name
+            if match.matched and vote_pid is not None:
+                claimed_face = self._co_visible_claimed_pids(track_id, frame_idx, face_only=True)
+                if vote_pid in claimed_face and claimed_face[vote_pid][1] >= (match.sim_1 + 0.02):
+                    # Another co-visible track in this frame holds this identity with higher face similarity
+                    vote_pid = None
+                    vote_name = None
+
+            tm.vote_window.append((vote_pid, vote_name, match.sim_1))
 
             # Tally sliding window votes
             pid_counts: Counter = Counter()
@@ -313,8 +353,8 @@ class IdentityMatcher:
                     if tm.cached_reid_embedding is not None:
                         self._upsert_session_reid(top_pid, tm.locked_name, tm.cached_reid_embedding, ts)
                 else:
-                    # If temporarily bridged by Re-ID, revoke bridge if frontal face rejects twice
-                    if tm.locked_person_id is not None and not tm.locked_via_face and unknown_votes >= 2:
+                    # Immediately revoke temporary Re-ID bridge if frontal face rejects
+                    if tm.locked_person_id is not None and not tm.locked_via_face and unknown_votes >= 1:
                         tm.locked_person_id = None
                         tm.locked_name = None
                         tm.locked_confidence = 0.0
@@ -397,9 +437,12 @@ class IdentityMatcher:
             if tm.frontal_face_rejected_unknown or not self._session_reid:
                 return None
 
-            # Search short-term session Re-ID memory with margin check
+            # Search short-term session Re-ID memory excluding identities already locked on co-visible tracks
+            claimed = self._co_visible_claimed_pids(track_id, frame_idx)
             scores: List[Tuple[str, str, float]] = []
             for pid, entry in self._session_reid.items():
+                if pid in claimed:
+                    continue
                 if (ts - entry.last_seen_ts) > self.cfg.session_reid_ttl_sec:
                     continue
                 sim = float(np.dot(norm_emb, entry.embedding))
@@ -425,6 +468,70 @@ class IdentityMatcher:
                 return self._build_decision(tm, quality=quality, votes_for_label=0, state_changed=state_changed)
 
             return None
+
+    def resolve_frame_conflicts(
+        self,
+        active_track_ids: Sequence[int],
+        frame_idx: int,
+        decisions: Dict[int, TrackDecision],
+    ) -> Dict[int, TrackDecision]:
+        """Enforce 1-to-1 identity uniqueness across co-visible tracks in the same frame."""
+        with self._lock:
+            by_pid: Dict[str, List[int]] = {}
+            for tid in active_track_ids:
+                dec = decisions.get(tid)
+                tm = self._tracks.get(tid)
+                if dec is None or tm is None:
+                    continue
+                if dec.state == STATE_LOCKED and dec.person_id is not None:
+                    by_pid.setdefault(dec.person_id, []).append(tid)
+
+            for pid, competing_tids in by_pid.items():
+                if len(competing_tids) < 2:
+                    continue
+
+                def _priority(tid: int) -> Tuple[int, float, int, int]:
+                    tm = self._tracks[tid]
+                    return (
+                        1 if tm.locked_via_face else 0,
+                        float(tm.locked_confidence),
+                        decisions[tid].votes_for_label,
+                        -tid,
+                    )
+
+                ranked_tids = sorted(competing_tids, key=_priority, reverse=True)
+                for loser_tid in ranked_tids[1:]:
+                    loser = self._tracks[loser_tid]
+                    cleaned = deque(
+                        [
+                            (None, None, sim) if p == pid else (p, n, sim)
+                            for p, n, sim in loser.vote_window
+                        ],
+                        maxlen=self.cfg.voting_window,
+                    )
+                    loser.vote_window = cleaned
+                    unknown_votes = sum(1 for p, _, _ in loser.vote_window if p is None)
+                    loser.locked_person_id = None
+                    loser.locked_confidence = 0.0
+                    loser.locked_via_face = False
+                    loser.last_face_check_frame = -10_000_000
+                    if loser.frontal_face_rejected_unknown or unknown_votes >= self.cfg.min_votes_to_lock:
+                        loser.state = STATE_UNKNOWN
+                        loser.locked_name = "Unknown"
+                        loser.frontal_face_rejected_unknown = True
+                        loser.last_modality = MODALITY_FACE
+                    else:
+                        loser.state = STATE_VERIFYING
+                        loser.locked_name = None
+                        loser.last_modality = MODALITY_GATE
+
+                    decisions[loser_tid] = self._build_decision(
+                        loser,
+                        quality=decisions[loser_tid].quality,
+                        votes_for_label=0,
+                        state_changed=True,
+                    )
+            return decisions
 
     def get_track_decision(
         self,

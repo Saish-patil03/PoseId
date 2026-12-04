@@ -49,8 +49,8 @@ identity:
 matcher:
   face_threshold: 0.55           # Minimum cosine similarity sim_1 for valid face match
   margin_delta: 0.08             # Minimum margin (sim_1 - sim_2) against runner-up person
-  reid_threshold: 0.68           # Cosine similarity threshold for short-term body Re-ID fallback
-  reid_margin_delta: 0.06        # Margin against other active session Re-ID identities
+  reid_threshold: 0.76           # Cosine similarity threshold for short-term body Re-ID fallback
+  reid_margin_delta: 0.08        # Margin against other active session Re-ID identities
   voting_window: 5               # Sliding window size K=5
   min_votes_to_lock: 3           # Minimum consistent votes to lock an identity
   overwrite_min_votes: 4         # Stronger evidence needed to overwrite an already-locked ID

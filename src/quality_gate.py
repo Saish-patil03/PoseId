@@ -36,6 +36,7 @@ class QualityResult:
     face_roi: Optional[Tuple[int, int, int, int]]        # [x1, y1, x2, y2]
     head_crop_roi: Optional[Tuple[int, int, int, int]]   # Expanded ROI for SCRFD
     gate_ms: float = 0.0
+    face_anchors: Tuple[Tuple[float, float], ...] = ()   # Visible facial keypoints (nose, eyes)
 
     @property
     def quality_score(self) -> float:
@@ -204,6 +205,7 @@ class QualityGate:
 
         yaw_deg, frontality, pose_issue = estimate_yaw_and_frontality(nose, l_eye, r_eye, l_ear, r_ear)
         face_roi, head_roi = self._derive_face_rois(frame.shape, person_bbox, keypoints)
+        face_anchors = tuple((float(p[0]), float(p[1])) for p in (nose, l_eye, r_eye) if p is not None)
 
         if face_roi is None:
             return QualityResult(
@@ -217,6 +219,7 @@ class QualityGate:
                 face_roi=None,
                 head_crop_roi=None,
                 gate_ms=(time.perf_counter() - t0) * 1000.0,
+                face_anchors=face_anchors,
             )
 
         x1, y1, x2, y2 = face_roi
@@ -246,6 +249,7 @@ class QualityGate:
             face_roi=face_roi,
             head_crop_roi=head_roi,
             gate_ms=(time.perf_counter() - t0) * 1000.0,
+            face_anchors=face_anchors,
         )
 
     def evaluate_detected_face(
