@@ -274,7 +274,10 @@
       return;
     }
     if (!resp.ok) {
-      showEnrollStatus(data.detail || "Enrollment failed.", true);
+      const reasons = Array.isArray(data.rejected_reasons) && data.rejected_reasons.length
+        ? ` [${data.rejected_reasons.join(", ")}]`
+        : "";
+      showEnrollStatus((data.detail || "Enrollment failed.") + reasons, true);
       return;
     }
 

@@ -87,7 +87,7 @@ class PoseIDWebService:
 
         self._frame_cond = threading.Condition()
         init_msg = (
-            "Cloud GPU Ready — Enable Browser Cam or switch RTSP source."
+            "Cloud GPU Ready | Enable Browser Cam or switch RTSP source."
             if self.cloud_mode
             else "Initializing PoseID pipeline..."
         )
@@ -433,8 +433,9 @@ class PoseIDWebService:
             tags.append(tag)
 
         if not embs:
+            reason_summary = ", ".join(sorted(set(rejections))) if rejections else "no_face_detected"
             return 422, {
-                "detail": "No clean faces passed Quality Gate (blur, yaw, or resolution >= 64x64).",
+                "detail": f"No clean faces passed Quality Gate ({reason_summary}).",
                 "rejected_reasons": rejections,
             }
 

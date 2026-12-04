@@ -45,10 +45,22 @@ class QualityResult:
         return float(0.45 * self.frontality_score + 0.35 * sharp_norm + 0.20 * res_norm)
 
 
-def compute_laplacian_variance(bgr_crop: np.ndarray) -> float:
-    """Compute Variance of Laplacian on a BGR image crop as a focus/blur metric."""
+def compute_laplacian_variance(bgr_crop: np.ndarray, canonical_max_side: int = 112) -> float:
+    """Compute scale-normalized Variance of Laplacian on a BGR face crop.
+
+    Crops larger than ``canonical_max_side`` (112 px, matching ArcFace input) are
+    downscaled with INTER_AREA so close-up smooth portraits are judged consistently
+    with mid-range detections, while smaller crops are never upscaled.
+    """
     if bgr_crop is None or bgr_crop.size == 0 or bgr_crop.shape[0] < 4 or bgr_crop.shape[1] < 4:
         return 0.0
+    h, w = bgr_crop.shape[:2]
+    max_dim = max(h, w)
+    if max_dim > canonical_max_side:
+        scale = canonical_max_side / float(max_dim)
+        new_w = max(4, int(round(w * scale)))
+        new_h = max(4, int(round(h * scale)))
+        bgr_crop = cv2.resize(bgr_crop, (new_w, new_h), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
