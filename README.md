@@ -191,4 +191,13 @@ To minimize thermal load on fanless laptops (e.g., MacBook Air):
   - `perception.pose_model: "yolo11n-pose.pt"` (nano pose model)
   - `perception.imgsz: 480`
   - `source.width: 640`, `source.height: 480`
-- **Remote GPU Offloading:** GitHub stores the source code only (it does not run live CV inference). To keep all ML compute off your laptop, clone the GitHub repo onto a cloud GPU server (or Colab/VM), run `python3 -m web.server --source <rtsp_or_video> --port 8000`, and forward the dashboard to your laptop via `ssh -L 8000:localhost:8000 user@remote-gpu-host`.
+- **Remote GPU Offloading (Vercel + Modal):** GitHub stores the source code only. To keep all heavy ML inference off your laptop:
+  1. **Deploy the GPU Backend to Modal:**
+     ```bash
+     pip install modal
+     modal setup
+     modal deploy modal_app.py
+     ```
+     Copy the deployed Modal URL (e.g. `https://<user>--poseid-backend-fastapi-app.modal.run`).
+  2. **Deploy the Frontend to Vercel:** Import the GitHub repo in Vercel (uses `vercel.json`).
+  3. **Connect:** Open your Vercel URL, paste the Modal URL into the **Modal/API URL** field in the top bar (or append `?api=https://...modal.run`), click **Connect**, and toggle **Browser Cam** to stream your laptop webcam to the Modal T4 GPU!

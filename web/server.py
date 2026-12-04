@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import logging
+import os
 import sys
 import threading
 import time
@@ -22,6 +24,7 @@ import cv2
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -65,6 +68,10 @@ class PoseIDWebService:
     def __init__(self, cfg: PoseIDConfig, source_override: Optional[str] = None) -> None:
         self.cfg = cfg
         self.source_override = source_override
+        self.cloud_mode = (
+            os.environ.get("POSEID_CLOUD_MODE", "0") == "1"
+            or (source_override is not None and str(source_override).strip().lower() == "cloud")
+        )
         self.pipeline = PoseIDPipeline(cfg)
         self.visualizer = PoseIDVisualizer(
             show_skeleton=cfg.visualization.show_skeleton,
@@ -75,9 +82,16 @@ class PoseIDWebService:
         self._cap: Optional[ThreadedVideoCapture] = None
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
+        self._infer_lock = threading.Lock()
+        self._external_frame_idx = 0
 
         self._frame_cond = threading.Condition()
-        self._latest_jpeg: bytes = self._encode_placeholder("Initializing PoseID pipeline...")
+        init_msg = (
+            "Cloud GPU Ready — Enable Browser Cam or switch RTSP source."
+            if self.cloud_mode
+            else "Initializing PoseID pipeline..."
+        )
+        self._latest_jpeg: bytes = self._encode_placeholder(init_msg)
         self._latest_raw_frame: Optional[np.ndarray] = None
         self._frame_seq: int = 0
 
@@ -120,9 +134,10 @@ class PoseIDWebService:
 
     def start(self) -> None:
         self._stop_event.clear()
-        self._cap = ThreadedVideoCapture(self.cfg.source, source_override=self.source_override).start()
-        self._worker = threading.Thread(target=self._inference_loop, name="PoseID-WebLoop", daemon=True)
-        self._worker.start()
+        if not self.cloud_mode:
+            self._cap = ThreadedVideoCapture(self.cfg.source, source_override=self.source_override).start()
+            self._worker = threading.Thread(target=self._inference_loop, name="PoseID-WebLoop", daemon=True)
+            self._worker.start()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -147,8 +162,12 @@ class PoseIDWebService:
         self.source_override = new_source.strip()
         new_cap = ThreadedVideoCapture(self.cfg.source, source_override=self.source_override).start()
         with self._state_lock:
+            self.cloud_mode = False
             self._cap = new_cap
             self._latest_telemetry["source"] = str(new_cap.source)
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(target=self._inference_loop, name="PoseID-WebLoop", daemon=True)
+            self._worker.start()
         self._emit_event("SYSTEM", f"Switched video source to {new_cap.source!r}", modality="[SYS]")
         return str(new_cap.source)
 
@@ -177,6 +196,137 @@ class PoseIDWebService:
                 }
             )
 
+    def process_and_publish_frame(
+        self,
+        frame: np.ndarray,
+        frame_idx: int,
+        timestamp: float,
+        capture_ms: float = 0.0,
+        source_label: str = "stream",
+    ) -> Tuple[bytes, Dict[str, Any], List[Dict[str, Any]]]:
+        """Run 4-stage pipeline, render annotations, update shared telemetry/events."""
+        with self._infer_lock:
+            step = self.pipeline.process_frame(
+                frame=frame,
+                frame_idx=frame_idx,
+                timestamp=timestamp,
+                capture_ms=capture_ms,
+            )
+
+        annotated = self.visualizer.render(
+            frame=step.frame,
+            tracks=step.tracks,
+            decisions=step.decisions,
+            telemetry=step.telemetry,
+            show_hotkeys=False,
+        )
+        jpeg = self._encode_jpeg(annotated)
+
+        now_wall = time.time()
+        track_payload: List[Dict[str, Any]] = []
+        for trk in step.tracks:
+            dec = step.decisions.get(trk.track_id)
+            if dec is None:
+                continue
+            track_payload.append(
+                {
+                    "track_id": dec.track_id,
+                    "state": dec.state,
+                    "label": dec.label,
+                    "confidence": round(dec.confidence, 3),
+                    "modality": dec.modality,
+                    "votes": f"{dec.votes_for_label}/{dec.window_size}",
+                    "yaw_deg": round(dec.quality.estimated_yaw_deg, 1) if dec.quality else None,
+                    "sharpness": round(dec.quality.sharpness, 1) if dec.quality else None,
+                    "gate_passed": dec.quality.passed if dec.quality else None,
+                    "gate_reason": dec.quality.rejection_reason if dec.quality else None,
+                }
+            )
+
+            if dec.state in (STATE_LOCKED, STATE_UNKNOWN):
+                alert_key = (dec.track_id, dec.state, dec.label)
+                last_ts = self._last_track_alert_ts.get(alert_key, 0.0)
+                if dec.state_changed or (now_wall - last_ts) >= 8.0:
+                    self._last_track_alert_ts[alert_key] = now_wall
+                    if dec.state == STATE_UNKNOWN:
+                        self._emit_event(
+                            kind="UNKNOWN",
+                            message=f"Unknown person detected on track #{dec.track_id}",
+                            person="Unknown",
+                            track_id=dec.track_id,
+                            confidence=dec.confidence,
+                            modality=dec.modality,
+                        )
+                    else:
+                        self._emit_event(
+                            kind="LOCKED",
+                            message=f"Verified {dec.label} on track #{dec.track_id} ({dec.confidence:.2f})",
+                            person=dec.label,
+                            track_id=dec.track_id,
+                            confidence=dec.confidence,
+                            modality=dec.modality,
+                        )
+
+        t = step.telemetry
+        telemetry_dict: Dict[str, Any] = {
+            "fps": round(t.fps, 1),
+            "capture_ms": round(t.capture_ms, 2),
+            "pose_ms": round(t.pose_ms, 2),
+            "gate_ms": round(t.gate_ms, 2),
+            "face_ms": round(t.face_ms, 2),
+            "reid_ms": round(t.reid_ms, 2),
+            "total_ms": round(t.total_ms, 2),
+            "active_tracks": t.active_tracks,
+            "locked_count": t.locked_count,
+            "verifying_count": t.verifying_count,
+            "unknown_count": t.unknown_count,
+            "device": t.device,
+            "reid_backbone": t.reid_backbone,
+            "registry_backend": self.pipeline.registry.backend_name,
+            "source": source_label,
+        }
+
+        with self._state_lock:
+            self._latest_raw_frame = frame.copy()
+            self._latest_tracks = track_payload
+            self._latest_telemetry = telemetry_dict
+
+        with self._frame_cond:
+            self._latest_jpeg = jpeg
+            self._frame_seq += 1
+            self._frame_cond.notify_all()
+
+        return jpeg, telemetry_dict, track_payload
+
+    def process_external_jpeg(self, raw_jpeg: bytes) -> Optional[Dict[str, Any]]:
+        """Decode client-sent JPEG frame (e.g. browser webcam -> Modal GPU) and return annotated result."""
+        arr = np.frombuffer(raw_jpeg, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return None
+        with self._state_lock:
+            self._external_frame_idx += 1
+            f_idx = self._external_frame_idx
+            prev_seq = self._event_seq
+
+        jpeg, telemetry, tracks = self.process_and_publish_frame(
+            frame=frame,
+            frame_idx=f_idx,
+            timestamp=time.time(),
+            capture_ms=0.0,
+            source_label="browser_cam",
+        )
+        with self._state_lock:
+            new_events = [ev for ev in self._events if ev["seq"] > prev_seq]
+            latest_seq = self._event_seq
+        return {
+            "image_b64": base64.b64encode(jpeg).decode("ascii"),
+            "telemetry": telemetry,
+            "tracks": tracks,
+            "events": new_events,
+            "latest_event_seq": latest_seq,
+        }
+
     def _inference_loop(self) -> None:
         while not self._stop_event.is_set():
             cap = self._cap
@@ -203,93 +353,13 @@ class PoseIDWebService:
                     time.sleep(0.25)
                 continue
 
-            step = self.pipeline.process_frame(
+            self.process_and_publish_frame(
                 frame=pkt.frame,
                 frame_idx=pkt.frame_idx,
                 timestamp=pkt.timestamp,
                 capture_ms=pkt.capture_ms,
+                source_label=str(cap.source),
             )
-
-            annotated = self.visualizer.render(
-                frame=step.frame,
-                tracks=step.tracks,
-                decisions=step.decisions,
-                telemetry=step.telemetry,
-                show_hotkeys=False,
-            )
-            jpeg = self._encode_jpeg(annotated)
-
-            now_wall = time.time()
-            track_payload: List[Dict[str, Any]] = []
-            for trk in step.tracks:
-                dec = step.decisions.get(trk.track_id)
-                if dec is None:
-                    continue
-                track_payload.append(
-                    {
-                        "track_id": dec.track_id,
-                        "state": dec.state,
-                        "label": dec.label,
-                        "confidence": round(dec.confidence, 3),
-                        "modality": dec.modality,
-                        "votes": f"{dec.votes_for_label}/{dec.window_size}",
-                        "yaw_deg": round(dec.quality.estimated_yaw_deg, 1) if dec.quality else None,
-                        "sharpness": round(dec.quality.sharpness, 1) if dec.quality else None,
-                        "gate_passed": dec.quality.passed if dec.quality else None,
-                        "gate_reason": dec.quality.rejection_reason if dec.quality else None,
-                    }
-                )
-
-                if dec.state in (STATE_LOCKED, STATE_UNKNOWN):
-                    alert_key = (dec.track_id, dec.state, dec.label)
-                    last_ts = self._last_track_alert_ts.get(alert_key, 0.0)
-                    if dec.state_changed or (now_wall - last_ts) >= 8.0:
-                        self._last_track_alert_ts[alert_key] = now_wall
-                        if dec.state == STATE_UNKNOWN:
-                            self._emit_event(
-                                kind="UNKNOWN",
-                                message=f"Unknown person detected on track #{dec.track_id}",
-                                person="Unknown",
-                                track_id=dec.track_id,
-                                confidence=dec.confidence,
-                                modality=dec.modality,
-                            )
-                        else:
-                            self._emit_event(
-                                kind="LOCKED",
-                                message=f"Verified {dec.label} on track #{dec.track_id} ({dec.confidence:.2f})",
-                                person=dec.label,
-                                track_id=dec.track_id,
-                                confidence=dec.confidence,
-                                modality=dec.modality,
-                            )
-
-            with self._state_lock:
-                self._latest_raw_frame = pkt.frame.copy()
-                self._latest_tracks = track_payload
-                t = step.telemetry
-                self._latest_telemetry = {
-                    "fps": round(t.fps, 1),
-                    "capture_ms": round(t.capture_ms, 2),
-                    "pose_ms": round(t.pose_ms, 2),
-                    "gate_ms": round(t.gate_ms, 2),
-                    "face_ms": round(t.face_ms, 2),
-                    "reid_ms": round(t.reid_ms, 2),
-                    "total_ms": round(t.total_ms, 2),
-                    "active_tracks": t.active_tracks,
-                    "locked_count": t.locked_count,
-                    "verifying_count": t.verifying_count,
-                    "unknown_count": t.unknown_count,
-                    "device": t.device,
-                    "reid_backbone": t.reid_backbone,
-                    "registry_backend": self.pipeline.registry.backend_name,
-                    "source": str(cap.source),
-                }
-
-            with self._frame_cond:
-                self._latest_jpeg = jpeg
-                self._frame_seq += 1
-                self._frame_cond.notify_all()
 
             target_fps = float(self.cfg.web.target_fps)
             if target_fps > 0.0:
@@ -422,6 +492,13 @@ def create_app(cfg: Optional[PoseIDConfig] = None, source_override: Optional[str
             service.stop()
 
     app = FastAPI(title="PoseID Dashboard API", version="1.0.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.state.service = service
 
     if STATIC_DIR.exists():
@@ -567,6 +644,30 @@ def create_app(cfg: Optional[PoseIDConfig] = None, source_override: Optional[str
             pass
         except Exception as exc:
             logger.debug("WebSocket session ended: %s", exc)
+
+    @app.post("/api/infer-frame")
+    async def infer_frame_http(file: UploadFile = File(...)):
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty frame payload.")
+        res = await asyncio.to_thread(service.process_external_jpeg, raw)
+        if res is None:
+            raise HTTPException(status_code=400, detail="Invalid image frame.")
+        return res
+
+    @app.websocket("/ws/infer")
+    async def ws_infer(websocket: WebSocket):
+        await websocket.accept()
+        try:
+            while True:
+                raw_bytes = await websocket.receive_bytes()
+                res = await asyncio.to_thread(service.process_external_jpeg, raw_bytes)
+                if res is not None:
+                    await websocket.send_json(res)
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            logger.debug("Browser-cam infer WebSocket ended: %s", exc)
 
     return app
 

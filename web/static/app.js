@@ -10,10 +10,14 @@
     statDevice: document.getElementById("stat-device"),
     badgeReID: document.getElementById("badge-reid"),
     badgeBackend: document.getElementById("badge-backend"),
+    backendForm: document.getElementById("backend-form"),
+    backendInput: document.getElementById("backend-input"),
     sourceForm: document.getElementById("source-form"),
     sourceInput: document.getElementById("source-input"),
+    btnBrowserCam: document.getElementById("btn-browser-cam"),
     btnSkeleton: document.getElementById("btn-skeleton"),
     btnDebug: document.getElementById("btn-debug"),
+    mjpegStream: document.getElementById("mjpeg-stream"),
     tracksSummary: document.getElementById("tracks-summary"),
     tracksGrid: document.getElementById("tracks-grid"),
     sliderFace: document.getElementById("slider-face-thresh"),
@@ -38,6 +42,20 @@
     btnCancelEnroll: document.getElementById("btn-cancel-enroll"),
   };
 
+  function resolveInitialBackend() {
+    const params = new URLSearchParams(window.location.search);
+    const paramApi = params.get("api") || params.get("backend");
+    if (paramApi) {
+      const cleaned = paramApi.replace(/\/+$/, "");
+      localStorage.setItem("poseid_api_base", cleaned);
+      return cleaned;
+    }
+    const stored = localStorage.getItem("poseid_api_base");
+    if (stored) return stored.replace(/\/+$/, "");
+    return window.location.origin;
+  }
+
+  let apiBase = resolveInitialBackend();
   let configState = {
     face_threshold: 0.55,
     margin_delta: 0.08,
@@ -48,6 +66,28 @@
   let pendingEnrollAction = null;
   let sliderTimer = null;
   let renderedEvents = [];
+  let eventsSocket = null;
+
+  // Browser-cam cloud streaming state
+  let browserCamActive = false;
+  let camMediaStream = null;
+  let camVideoEl = null;
+  let camCanvasEl = null;
+  let inferSocket = null;
+  let inferInFlight = false;
+  let camFrameTimer = null;
+
+  function apiUrl(path) {
+    return `${apiBase}${path}`;
+  }
+
+  function wsUrl(path) {
+    const u = new URL(apiBase);
+    u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+    u.pathname = path;
+    u.search = "";
+    return u.toString();
+  }
 
   function escapeHtml(text) {
     return String(text ?? "")
@@ -70,7 +110,7 @@
 
   async function patchConfig(partial) {
     try {
-      const resp = await fetch("/api/config", {
+      const resp = await fetch(apiUrl("/api/config"), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(partial),
@@ -159,7 +199,7 @@
 
   async function refreshRegistry() {
     try {
-      const resp = await fetch("/api/registry");
+      const resp = await fetch(apiUrl("/api/registry"));
       if (!resp.ok) return;
       const data = await resp.json();
       const persons = data.persons || [];
@@ -188,7 +228,7 @@
         btn.addEventListener("click", async () => {
           const pid = btn.getAttribute("data-person-id");
           if (!pid) return;
-          const delResp = await fetch(`/api/registry/${encodeURIComponent(pid)}`, { method: "DELETE" });
+          const delResp = await fetch(apiUrl(`/api/registry/${encodeURIComponent(pid)}`), { method: "DELETE" });
           if (delResp.ok) {
             showEnrollStatus("Identity removed from registry.");
             refreshRegistry();
@@ -219,7 +259,7 @@
       fd.append("files", f);
     }
 
-    const resp = await fetch("/api/registry/enroll", { method: "POST", body: fd });
+    const resp = await fetch(apiUrl("/api/registry/enroll"), { method: "POST", body: fd });
     const data = await resp.json();
     if (resp.status === 409) {
       el.conflictText.textContent = data.detail || "Potential duplicate identity detected.";
@@ -245,7 +285,7 @@
       showEnrollStatus("Enter a name before capturing from live feed.", true);
       return;
     }
-    const resp = await fetch("/api/registry/enroll-snapshot", {
+    const resp = await fetch(apiUrl("/api/registry/enroll-snapshot"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, force }),
@@ -280,9 +320,14 @@
     }, 90);
   }
 
-  function connectWebSocket() {
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${window.location.host}/ws/events`);
+  function connectEventsSocket() {
+    if (eventsSocket) {
+      try { eventsSocket.close(); } catch (_) {}
+      eventsSocket = null;
+    }
+    const targetUrl = wsUrl("/ws/events");
+    const ws = new WebSocket(targetUrl);
+    eventsSocket = ws;
 
     ws.onopen = () => {
       el.wsIndicator.classList.remove("error");
@@ -290,6 +335,7 @@
     };
 
     ws.onmessage = (evt) => {
+      if (browserCamActive) return;
       try {
         const msg = JSON.parse(evt.data);
         renderTelemetry(msg.telemetry);
@@ -306,13 +352,147 @@
     };
 
     ws.onclose = () => {
+      if (eventsSocket !== ws) return;
       el.wsIndicator.classList.remove("connected");
       el.wsIndicator.classList.add("error");
-      setTimeout(connectWebSocket, 1500);
+      setTimeout(() => {
+        if (eventsSocket === ws) connectEventsSocket();
+      }, 2000);
     };
   }
 
+  async function stopBrowserCam() {
+    browserCamActive = false;
+    el.btnBrowserCam.classList.remove("active");
+    if (camFrameTimer) {
+      clearInterval(camFrameTimer);
+      camFrameTimer = null;
+    }
+    if (inferSocket) {
+      try { inferSocket.close(); } catch (_) {}
+      inferSocket = null;
+    }
+    if (camMediaStream) {
+      camMediaStream.getTracks().forEach((t) => t.stop());
+      camMediaStream = null;
+    }
+    inferInFlight = false;
+    el.mjpegStream.src = apiUrl("/api/stream");
+  }
+
+  async function startBrowserCam() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showEnrollStatus("Browser camera API unavailable (requires HTTPS or localhost).", true);
+      return;
+    }
+    try {
+      camMediaStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+    } catch (err) {
+      showEnrollStatus(`Camera permission denied: ${err.message}`, true);
+      return;
+    }
+
+    if (!camVideoEl) {
+      camVideoEl = document.createElement("video");
+      camVideoEl.playsInline = true;
+      camVideoEl.muted = true;
+    }
+    if (!camCanvasEl) {
+      camCanvasEl = document.createElement("canvas");
+    }
+
+    camVideoEl.srcObject = camMediaStream;
+    await camVideoEl.play();
+
+    browserCamActive = true;
+    el.btnBrowserCam.classList.add("active");
+    el.mjpegStream.removeAttribute("src");
+
+    inferSocket = new WebSocket(wsUrl("/ws/infer"));
+    inferSocket.onopen = () => {
+      el.wsIndicator.classList.remove("error");
+      el.wsIndicator.classList.add("connected");
+    };
+    inferSocket.onmessage = (evt) => {
+      inferInFlight = false;
+      try {
+        const res = JSON.parse(evt.data);
+        if (res.image_b64) {
+          el.mjpegStream.src = `data:image/jpeg;base64,${res.image_b64}`;
+        }
+        renderTelemetry(res.telemetry);
+        renderTracks(res.tracks, res.telemetry);
+        if (res.events && res.events.length > 0) {
+          prependEvents(res.events);
+        }
+      } catch (err) {
+        console.error("Cloud infer parse error:", err);
+      }
+    };
+    inferSocket.onclose = () => {
+      if (browserCamActive) stopBrowserCam();
+    };
+
+    camFrameTimer = setInterval(() => {
+      if (!browserCamActive || !inferSocket || inferSocket.readyState !== WebSocket.OPEN) return;
+      if (inferInFlight || camVideoEl.videoWidth === 0) return;
+
+      camCanvasEl.width = camVideoEl.videoWidth;
+      camCanvasEl.height = camVideoEl.videoHeight;
+      const ctx = camCanvasEl.getContext("2d");
+      ctx.drawImage(camVideoEl, 0, 0, camCanvasEl.width, camCanvasEl.height);
+
+      inferInFlight = true;
+      camCanvasEl.toBlob(
+        (blob) => {
+          if (!blob || !inferSocket || inferSocket.readyState !== WebSocket.OPEN) {
+            inferInFlight = false;
+            return;
+          }
+          inferSocket.send(blob);
+        },
+        "image/jpeg",
+        0.78
+      );
+    }, 85);
+  }
+
+  function reconnectBackend(newBase) {
+    apiBase = newBase.replace(/\/+$/, "");
+    localStorage.setItem("poseid_api_base", apiBase);
+    el.backendInput.value = apiBase === window.location.origin ? "" : apiBase;
+    if (!browserCamActive) {
+      el.mjpegStream.src = apiUrl("/api/stream");
+    }
+    fetch(apiUrl("/api/config"))
+      .then((r) => r.json())
+      .then((cfg) => {
+        configState = cfg;
+        syncConfigUI();
+      })
+      .catch(() => {});
+    refreshRegistry();
+    connectEventsSocket();
+  }
+
   // Event bindings
+  el.backendForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const val = el.backendInput.value.trim();
+    reconnectBackend(val || window.location.origin);
+  });
+
+  el.btnBrowserCam.addEventListener("click", () => {
+    if (browserCamActive) {
+      stopBrowserCam();
+    } else {
+      startBrowserCam();
+    }
+  });
+
   el.sliderFace.addEventListener("input", scheduleSliderPatch);
   el.sliderMargin.addEventListener("input", scheduleSliderPatch);
   el.sliderReID.addEventListener("input", scheduleSliderPatch);
@@ -329,7 +509,8 @@
     e.preventDefault();
     const src = el.sourceInput.value.trim();
     if (!src) return;
-    await fetch("/api/source", {
+    if (browserCamActive) await stopBrowserCam();
+    await fetch(apiUrl("/api/source"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ source: src }),
@@ -358,14 +539,5 @@
   });
 
   // Boot
-  fetch("/api/config")
-    .then((r) => r.json())
-    .then((cfg) => {
-      configState = cfg;
-      syncConfigUI();
-    })
-    .catch(() => {});
-
-  refreshRegistry();
-  connectWebSocket();
+  reconnectBackend(apiBase);
 })();

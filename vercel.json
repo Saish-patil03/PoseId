@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "rewrites": [
+    { "source": "/static/(.*)", "destination": "/web/static/$1" },
+    { "source": "/(.*)", "destination": "/web/static/index.html" }
+  ]
+}

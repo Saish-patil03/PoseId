@@ -38,10 +38,15 @@
     </div>
 
     <div class="topbar-actions">
+      <form id="backend-form" class="source-form">
+        <input id="backend-input" type="url" placeholder="Modal/API URL (default: same origin)" aria-label="Backend URL" />
+        <button type="submit" class="btn btn-ghost">Connect</button>
+      </form>
       <form id="source-form" class="source-form">
         <input id="source-input" type="text" placeholder="0 / RTSP / video.mp4" aria-label="Video Source" />
         <button type="submit" class="btn btn-ghost">Switch</button>
       </form>
+      <button id="btn-browser-cam" class="btn btn-toggle" type="button" title="Stream laptop webcam to Modal/Cloud backend">Browser Cam</button>
       <button id="btn-skeleton" class="btn btn-toggle active" type="button">Skeleton</button>
       <button id="btn-debug" class="btn btn-toggle active" type="button">Debug</button>
     </div>
@@ -60,7 +65,7 @@
           </div>
         </div>
         <div class="video-frame-wrap">
-          <img id="mjpeg-stream" src="/api/stream" alt="PoseID Live Video Stream" />
+          <img id="mjpeg-stream" alt="PoseID Live Video Stream" />
         </div>
       </div>
 
