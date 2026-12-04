@@ -217,6 +217,7 @@ body {
 }
 
 .video-frame-wrap {
+  position: relative;
   background: #060709;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -227,11 +228,20 @@ body {
   min-height: 360px;
 }
 
-#mjpeg-stream {
+#mjpeg-stream,
+#browser-cam-video {
   width: 100%;
   height: auto;
   display: block;
   object-fit: contain;
+}
+
+#browser-cam-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
 /* Active Tracks */

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -154,6 +155,19 @@ def load_config(config_path: Optional[Union[str, Path]] = None) -> PoseIDConfig:
 
     cfg = PoseIDConfig.model_validate(raw_data)
     cfg.base_dir = base_dir
+
+    # Optional environment overrides (e.g. cloud / Modal low-latency presets)
+    env_pose = os.environ.get("POSEID_POSE_MODEL", "").strip()
+    if env_pose:
+        cfg.perception.pose_model = env_pose
+    env_imgsz = os.environ.get("POSEID_IMGSZ", "").strip()
+    if env_imgsz.isdigit():
+        cfg.perception.imgsz = max(160, int(env_imgsz))
+    env_det = os.environ.get("POSEID_FACE_DET_SIZE", "").strip()
+    if env_det.isdigit():
+        dim = max(160, int(env_det))
+        cfg.identity.face_det_size = (dim, dim)
+
     return cfg
 
 

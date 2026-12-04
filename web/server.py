@@ -14,7 +14,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -65,9 +65,15 @@ class SnapshotEnrollRequest(BaseModel):
 class PoseIDWebService:
     """Thread-safe controller bridging the 4-stage CV loop with FastAPI endpoints."""
 
-    def __init__(self, cfg: PoseIDConfig, source_override: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        cfg: PoseIDConfig,
+        source_override: Optional[str] = None,
+        on_registry_mutation: Optional[Callable[[], None]] = None,
+    ) -> None:
         self.cfg = cfg
         self.source_override = source_override
+        self.on_registry_mutation = on_registry_mutation
         self.cloud_mode = (
             os.environ.get("POSEID_CLOUD_MODE", "0") == "1"
             or (source_override is not None and str(source_override).strip().lower() == "cloud")
@@ -203,8 +209,9 @@ class PoseIDWebService:
         timestamp: float,
         capture_ms: float = 0.0,
         source_label: str = "stream",
+        encode_image: bool = True,
     ) -> Tuple[bytes, Dict[str, Any], List[Dict[str, Any]]]:
-        """Run 4-stage pipeline, render annotations, update shared telemetry/events."""
+        """Run 4-stage pipeline, optionally render annotations, and update telemetry/events."""
         with self._infer_lock:
             step = self.pipeline.process_frame(
                 frame=frame,
@@ -213,14 +220,20 @@ class PoseIDWebService:
                 capture_ms=capture_ms,
             )
 
-        annotated = self.visualizer.render(
-            frame=step.frame,
-            tracks=step.tracks,
-            decisions=step.decisions,
-            telemetry=step.telemetry,
-            show_hotkeys=False,
-        )
-        jpeg = self._encode_jpeg(annotated)
+        jpeg = b""
+        if encode_image:
+            annotated = self.visualizer.render(
+                frame=step.frame,
+                tracks=step.tracks,
+                decisions=step.decisions,
+                telemetry=step.telemetry,
+                show_hotkeys=False,
+            )
+            jpeg = self._encode_jpeg(annotated)
+
+        img_h, img_w = frame.shape[:2]
+        inv_w = 1.0 / max(float(img_w), 1.0)
+        inv_h = 1.0 / max(float(img_h), 1.0)
 
         now_wall = time.time()
         track_payload: List[Dict[str, Any]] = []
@@ -228,6 +241,26 @@ class PoseIDWebService:
             dec = step.decisions.get(trk.track_id)
             if dec is None:
                 continue
+
+            bx1, by1, bx2, by2 = [float(v) for v in trk.bbox]
+            norm_box = [
+                round(bx1 * inv_w, 4),
+                round(by1 * inv_h, 4),
+                round(bx2 * inv_w, 4),
+                round(by2 * inv_h, 4),
+            ]
+            norm_kpts = [
+                [round(float(k[0]) * inv_w, 4), round(float(k[1]) * inv_h, 4), round(float(k[2]), 2)]
+                for k in trk.keypoints
+            ]
+            norm_face = None
+            if dec.face_bbox is not None:
+                fx1, fy1, fx2, fy2 = dec.face_bbox
+                norm_face = [round(fx1 * inv_w, 4), round(fy1 * inv_h, 4), round(fx2 * inv_w, 4), round(fy2 * inv_h, 4)]
+            elif dec.quality is not None and dec.quality.face_roi is not None:
+                fx1, fy1, fx2, fy2 = dec.quality.face_roi
+                norm_face = [round(fx1 * inv_w, 4), round(fy1 * inv_h, 4), round(fx2 * inv_w, 4), round(fy2 * inv_h, 4)]
+
             track_payload.append(
                 {
                     "track_id": dec.track_id,
@@ -236,6 +269,9 @@ class PoseIDWebService:
                     "confidence": round(dec.confidence, 3),
                     "modality": dec.modality,
                     "votes": f"{dec.votes_for_label}/{dec.window_size}",
+                    "bbox": norm_box,
+                    "keypoints": norm_kpts,
+                    "face_bbox": norm_face,
                     "yaw_deg": round(dec.quality.estimated_yaw_deg, 1) if dec.quality else None,
                     "sharpness": round(dec.quality.sharpness, 1) if dec.quality else None,
                     "gate_passed": dec.quality.passed if dec.quality else None,
@@ -291,15 +327,16 @@ class PoseIDWebService:
             self._latest_tracks = track_payload
             self._latest_telemetry = telemetry_dict
 
-        with self._frame_cond:
-            self._latest_jpeg = jpeg
-            self._frame_seq += 1
-            self._frame_cond.notify_all()
+        if encode_image:
+            with self._frame_cond:
+                self._latest_jpeg = jpeg
+                self._frame_seq += 1
+                self._frame_cond.notify_all()
 
         return jpeg, telemetry_dict, track_payload
 
-    def process_external_jpeg(self, raw_jpeg: bytes) -> Optional[Dict[str, Any]]:
-        """Decode client-sent JPEG frame (e.g. browser webcam -> Modal GPU) and return annotated result."""
+    def process_external_jpeg(self, raw_jpeg: bytes, include_image: bool = True) -> Optional[Dict[str, Any]]:
+        """Decode client-sent JPEG frame (e.g. browser webcam -> Modal) and return predictions."""
         arr = np.frombuffer(raw_jpeg, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None:
@@ -315,17 +352,20 @@ class PoseIDWebService:
             timestamp=time.time(),
             capture_ms=0.0,
             source_label="browser_cam",
+            encode_image=include_image,
         )
         with self._state_lock:
             new_events = [ev for ev in self._events if ev["seq"] > prev_seq]
             latest_seq = self._event_seq
-        return {
-            "image_b64": base64.b64encode(jpeg).decode("ascii"),
+        payload: Dict[str, Any] = {
             "telemetry": telemetry,
             "tracks": tracks,
             "events": new_events,
             "latest_event_seq": latest_seq,
         }
+        if include_image:
+            payload["image_b64"] = base64.b64encode(jpeg).decode("ascii")
+        return payload
 
     def _inference_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -460,6 +500,11 @@ class PoseIDWebService:
             append_if_exists=True,
         )
         self.pipeline.matcher.reset_unknown_tracks()
+        if self.on_registry_mutation is not None:
+            try:
+                self.on_registry_mutation()
+            except Exception as exc:
+                logger.warning("Registry persistence hook warning: %s", exc)
         self._emit_event(
             kind="REGISTRY",
             message=f"Enrolled '{summary.name}' (+{len(embs)} samples, total={summary.sample_count})",
@@ -479,10 +524,18 @@ class PoseIDWebService:
         }
 
 
-def create_app(cfg: Optional[PoseIDConfig] = None, source_override: Optional[str] = None) -> FastAPI:
+def create_app(
+    cfg: Optional[PoseIDConfig] = None,
+    source_override: Optional[str] = None,
+    on_registry_mutation: Optional[Callable[[], None]] = None,
+) -> FastAPI:
     """Application factory creating FastAPI app with managed PoseID lifecycle."""
     loaded_cfg = cfg or load_config()
-    service = PoseIDWebService(loaded_cfg, source_override=source_override)
+    service = PoseIDWebService(
+        loaded_cfg,
+        source_override=source_override,
+        on_registry_mutation=on_registry_mutation,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -598,6 +651,11 @@ def create_app(cfg: Optional[PoseIDConfig] = None, source_override: Optional[str
         if not deleted:
             raise HTTPException(status_code=404, detail="Person not found in registry.")
         service.pipeline.matcher.invalidate_person(existing.person_id)
+        if service.on_registry_mutation is not None:
+            try:
+                service.on_registry_mutation()
+            except Exception as exc:
+                logger.warning("Registry persistence hook warning: %s", exc)
         service._emit_event(
             kind="REGISTRY",
             message=f"Deleted '{existing.name}' from registry",
@@ -659,10 +717,11 @@ def create_app(cfg: Optional[PoseIDConfig] = None, source_override: Optional[str
     @app.websocket("/ws/infer")
     async def ws_infer(websocket: WebSocket):
         await websocket.accept()
+        include_image = websocket.query_params.get("format", "jpeg").lower() != "json"
         try:
             while True:
                 raw_bytes = await websocket.receive_bytes()
-                res = await asyncio.to_thread(service.process_external_jpeg, raw_bytes)
+                res = await asyncio.to_thread(service.process_external_jpeg, raw_bytes, include_image)
                 if res is not None:
                     await websocket.send_json(res)
         except WebSocketDisconnect:

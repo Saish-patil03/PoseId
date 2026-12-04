@@ -34,7 +34,13 @@ image = (
         "python-multipart>=0.0.9",
         "websockets>=12.0",
     )
-    .env({"POSEID_CLOUD_MODE": "1", "PYTHONPATH": "/app"})
+    .env({
+        "POSEID_CLOUD_MODE": "1",
+        "PYTHONPATH": "/app",
+        "POSEID_POSE_MODEL": "yolo11n-pose.pt",
+        "POSEID_IMGSZ": "416",
+        "POSEID_FACE_DET_SIZE": "320",
+    })
     .add_local_dir(str(ROOT / "src"), "/app/src")
     .add_local_dir(str(ROOT / "web"), "/app/web")
     .add_local_file(str(ROOT / "enroll.py"), "/app/enroll.py")
@@ -72,4 +78,4 @@ def fastapi_app():
     from web.server import create_app
 
     cfg = load_config(Path("/app/config.yaml"))
-    return create_app(cfg=cfg, source_override="cloud")
+    return create_app(cfg=cfg, source_override="cloud", on_registry_mutation=data_vol.commit)
