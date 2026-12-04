@@ -1,3 +1,13 @@
+---
+title: PoseID Backend
+emoji: 🛡️
+colorFrom: green
+colorTo: gray
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # PoseID — Real-Time Multi-Modal Person Identity Detection System
 
 **PoseID** is a production-grade, 4-stage real-time computer vision system engineered for **near-zero False Acceptance Rate (FAR)** and sustained real-time FPS using **OpenCV, Ultralytics YOLO11-Pose, BoT-SORT tracking, InsightFace (ArcFace ResNet50), and OSNet Body Re-ID**.
