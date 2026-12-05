@@ -408,8 +408,9 @@ class EmbeddingRegistry:
             return np.stack([np.frombuffer(r["embedding"], dtype=np.float32).copy() for r in rows], axis=0)
 
     def _compute_all_person_scores(self, query_vec: np.ndarray) -> Dict[str, float]:
-        """Compute max cosine similarity per distinct person across templates and centroids."""
-        scores: Dict[str, float] = {}
+        """Compute consensus cosine similarity (0.85 * best_template + 0.15 * centroid) per person."""
+        centroid_scores: Dict[str, float] = {}
+        template_scores: Dict[str, float] = {}
         q = _l2_normalize_rows(query_vec)
 
         if self.use_faiss and self._faiss_centroid_index is not None and len(self._centroid_pids) > 0:
@@ -419,8 +420,8 @@ class EmbeddingRegistry:
                 if idx >= 0:
                     pid = self._centroid_pids[int(idx)]
                     fsim = float(sim)
-                    if fsim > scores.get(pid, -2.0):
-                        scores[pid] = fsim
+                    if fsim > centroid_scores.get(pid, -2.0):
+                        centroid_scores[pid] = fsim
 
             if self._faiss_template_index is not None and len(self._template_pids) > 0:
                 k_t = min(len(self._template_pids), max(64, self._max_samples_per_person * 4))
@@ -429,23 +430,33 @@ class EmbeddingRegistry:
                     if idx >= 0:
                         pid = self._template_pids[int(idx)]
                         fsim = float(sim)
-                        if fsim > scores.get(pid, -2.0):
-                            scores[pid] = fsim
-            return scores
+                        if fsim > template_scores.get(pid, -2.0):
+                            template_scores[pid] = fsim
+        else:
+            # Normalized NumPy matrix fallback
+            q1 = q[0]
+            if len(self._centroid_matrix) > 0:
+                c_sims = self._centroid_matrix @ q1
+                for pid, sim in zip(self._centroid_pids, c_sims.tolist()):
+                    if sim > centroid_scores.get(pid, -2.0):
+                        centroid_scores[pid] = float(sim)
 
-        # Normalized NumPy matrix fallback
-        q1 = q[0]
-        if len(self._centroid_matrix) > 0:
-            c_sims = self._centroid_matrix @ q1
-            for pid, sim in zip(self._centroid_pids, c_sims.tolist()):
-                if sim > scores.get(pid, -2.0):
-                    scores[pid] = float(sim)
+            if len(self._template_matrix) > 0:
+                t_sims = self._template_matrix @ q1
+                for pid, sim in zip(self._template_pids, t_sims.tolist()):
+                    if sim > template_scores.get(pid, -2.0):
+                        template_scores[pid] = float(sim)
 
-        if len(self._template_matrix) > 0:
-            t_sims = self._template_matrix @ q1
-            for pid, sim in zip(self._template_pids, t_sims.tolist()):
-                if sim > scores.get(pid, -2.0):
-                    scores[pid] = float(sim)
+        scores: Dict[str, float] = {}
+        for pid in self._person_names:
+            has_c = pid in centroid_scores
+            has_t = pid in template_scores
+            if has_t and has_c:
+                scores[pid] = float(0.85 * template_scores[pid] + 0.15 * centroid_scores[pid])
+            elif has_t:
+                scores[pid] = template_scores[pid]
+            elif has_c:
+                scores[pid] = centroid_scores[pid]
 
         return scores
 

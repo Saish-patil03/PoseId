@@ -563,6 +563,47 @@ class TestPoseIDCore(unittest.TestCase):
             self.assertEqual(body["person"]["name"], "UploadUser")
             reg.close()
 
+    def test_consensus_registry_scoring_and_cloud_env_overrides(self) -> None:
+        import os
+        from unittest.mock import patch
+        from src.config import load_config
+        from src.registry import EmbeddingRegistry
+        from src.config import RegistryConfig
+
+        with patch.dict(
+            os.environ,
+            {
+                "POSEID_POSE_MODEL": "yolo11m-pose.pt",
+                "POSEID_MIN_FACE_PX": "48",
+                "POSEID_FACE_DET_THRESH": "0.60",
+                "POSEID_REVERIFY_INTERVAL": "12",
+            },
+            clear=False,
+        ):
+            cfg = load_config(Path(__file__).resolve().parent.parent / "config.yaml")
+            self.assertEqual(cfg.perception.pose_model, "yolo11m-pose.pt")
+            self.assertEqual(cfg.quality_gate.min_face_width, 48)
+            self.assertEqual(cfg.quality_gate.min_face_height, 48)
+            self.assertAlmostEqual(cfg.identity.face_det_thresh, 0.60)
+            self.assertEqual(cfg.identity.reverify_interval, 12)
+
+        rng = np.random.default_rng(11)
+        core = rng.standard_normal(512).astype(np.float32)
+        core /= np.linalg.norm(core)
+        outlier = rng.standard_normal(512).astype(np.float32)
+        outlier -= np.dot(outlier, core) * core
+        outlier /= np.linalg.norm(outlier)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = EmbeddingRegistry(RegistryConfig(db_path=str(Path(tmp) / "c.db"), index_path=str(Path(tmp) / "c.faiss")))
+            # Person has 4 core samples + 1 stray outlier sample
+            reg.register_person("PersonA", np.stack([core, core, core, core, outlier], axis=0))
+            # Query matching ONLY the stray outlier must be dampened below 1.0 by 15% centroid consensus
+            scores_out = reg.search_top_persons(outlier)
+            self.assertLess(scores_out.sim_1, 0.92)
+            self.assertGreater(scores_out.sim_1, 0.80)
+            reg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

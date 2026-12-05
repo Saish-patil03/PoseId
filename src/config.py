@@ -167,6 +167,20 @@ def load_config(config_path: Optional[Union[str, Path]] = None) -> PoseIDConfig:
     if env_det.isdigit():
         dim = max(160, int(env_det))
         cfg.identity.face_det_size = (dim, dim)
+    env_min_face = os.environ.get("POSEID_MIN_FACE_PX", "").strip()
+    if env_min_face.isdigit():
+        px = max(32, int(env_min_face))
+        cfg.quality_gate.min_face_width = px
+        cfg.quality_gate.min_face_height = px
+    env_det_thresh = os.environ.get("POSEID_FACE_DET_THRESH", "").strip()
+    if env_det_thresh:
+        try:
+            cfg.identity.face_det_thresh = float(min(0.95, max(0.1, float(env_det_thresh))))
+        except ValueError:
+            pass
+    env_reverify = os.environ.get("POSEID_REVERIFY_INTERVAL", "").strip()
+    if env_reverify.isdigit():
+        cfg.identity.reverify_interval = max(1, int(env_reverify))
 
     return cfg
 

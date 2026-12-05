@@ -682,7 +682,7 @@
     if (inferInFlight || el.camVideo.videoWidth === 0) return;
 
     if (!camCaptureCanvas) camCaptureCanvas = document.createElement("canvas");
-    const targetW = Math.min(640, el.camVideo.videoWidth || 640);
+    const targetW = Math.min(512, el.camVideo.videoWidth || 512);
     const targetH = Math.max(240, Math.round((el.camVideo.videoHeight / el.camVideo.videoWidth) * targetW));
     camCaptureCanvas.width = targetW;
     camCaptureCanvas.height = targetH;
@@ -699,7 +699,7 @@
         inferSocket.send(blob);
       },
       "image/jpeg",
-      0.68
+      0.82
     );
   }
 

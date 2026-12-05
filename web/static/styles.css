@@ -225,13 +225,13 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 360px;
+  height: clamp(230px, 42vh, 360px);
 }
 
 #mjpeg-stream,
 #browser-cam-video {
   width: 100%;
-  height: auto;
+  height: 100%;
   display: block;
   object-fit: contain;
 }
@@ -374,8 +374,9 @@ input[type="range"] {
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 28px;
-  gap: 12px;
+  padding: 18px 24px;
+  gap: 8px;
+  overflow-y: auto;
   z-index: 3;
 }
 
