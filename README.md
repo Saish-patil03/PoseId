@@ -39,8 +39,9 @@ Video / RTSP / Webcam
 [Stage 4] Anti-False-Positive Matcher & Vector Store (src/matcher.py, src/registry.py)
       • SQLite + FAISS IndexFlatIP (with normalized NumPy fallback), embeddings only
       • Dual-Check Rule: sim_1 >= face_threshold (0.55) AND (sim_1 - sim_2) >= margin_delta (0.08)
-      • Temporal Hysteresis: 3/5 sliding-window votes to lock, 4/5 @ higher sim to overwrite
-      • Session Body Re-ID memory bridges turns/re-entries without overriding frontal rejections
+      • Landmark-anchored face ownership + 1-to-1 co-visible identity exclusivity per frame
+      • Temporal Hysteresis: 3/5 sliding-window votes to lock, 4/5 @ higher sim to overwrite (plus fast revocation on track takeover)
+      • Session Body Re-ID (`>= 0.76`) bridges turns/re-entries without overriding frontal rejections or duplicating visible identities
 ```
 
 ---
@@ -162,7 +163,7 @@ Open `http://localhost:8000` in your browser for:
 - Live MJPEG video stream & WebSocket telemetry HUD
 - Live sliders for `face_threshold`, `margin_delta`, and `reid_threshold`
 - Real-time detection log (`[FACE]`, `[RE-ID]`, `[TRACK]`, and `#FF2A4D` Unknown alerts)
-- Browser Enrollment Panel (multi-image upload or one-click **Capture Live**, conflict resolution, and Delete)
+- **Browser Enrollment Panel** (EXIF-safe multi-image **Upload & Enroll** or solo **Capture Live**, conflict resolution, and Delete)
 
 ---
 
@@ -201,7 +202,7 @@ To minimize thermal load on fanless laptops (e.g., MacBook Air):
   - `perception.pose_model: "yolo11n-pose.pt"` (nano pose model)
   - `perception.imgsz: 480`
   - `source.width: 640`, `source.height: 480`
-- **Free T4 GPU Backend (Google Colab + Vercel):** Open [colab_backend.ipynb](https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb) in Google Colab (`Runtime -> Change runtime type -> T4 GPU`), click **Run all**, and open the `https://pose-id.vercel.app/?api=...trycloudflare.com` link it prints.
+- **Free T4 GPU Backend (Google Colab + Vercel):** Open [colab_backend.ipynb](https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb) in Google Colab (`Runtime -> Change runtime type -> T4 GPU`), click **Run all**, and click the green **Open PoseID Dashboard (Connected to T4 GPU)** button printed under Cell 2 (auto-selects `cloudflared`, `localhost.run`, `Pinggy`, or optional `NGROK_AUTHTOKEN`).
 - **Remote GPU Offloading (Vercel + Modal):** GitHub stores the source code only. To keep all heavy ML inference off your laptop:
   1. **Deploy the GPU Backend to Modal:**
      ```bash
@@ -211,4 +212,4 @@ To minimize thermal load on fanless laptops (e.g., MacBook Air):
      ```
      Copy the deployed Modal URL (e.g. `https://<user>--poseid-backend-fastapi-app.modal.run`).
   2. **Deploy the Frontend to Vercel:** Import the GitHub repo in Vercel (uses `vercel.json`).
-  3. **Connect:** Open your Vercel URL, paste the Modal URL into the **Modal/API URL** field in the top bar (or append `?api=https://...modal.run`), click **Connect**, and toggle **Browser Cam** to stream your laptop webcam to the Modal T4 GPU!
+  3. **Connect:** Open your Vercel URL, paste your backend URL into the **Backend API URL** field in the top bar (or append `?api=https://...`), click **Connect**, and toggle **Browser Cam** to stream your laptop webcam to the GPU backend!
