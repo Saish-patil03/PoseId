@@ -34,6 +34,9 @@
     mjpegStream: document.getElementById("mjpeg-stream"),
     camVideo: document.getElementById("browser-cam-video"),
     camOverlay: document.getElementById("browser-cam-overlay"),
+    cloudSetupCard: document.getElementById("cloud-setup-card"),
+    cloudSetupDesc: document.getElementById("cloud-setup-desc"),
+    btnClearBackend: document.getElementById("btn-clear-backend"),
     tracksSummary: document.getElementById("tracks-summary"),
     tracksGrid: document.getElementById("tracks-grid"),
     sliderFace: document.getElementById("slider-face-thresh"),
@@ -58,7 +61,10 @@
     btnCancelEnroll: document.getElementById("btn-cancel-enroll"),
   };
 
-  const DEFAULT_LOCAL_BACKEND = "http://127.0.0.1:8000";
+  function isLocalOriginHost() {
+    const host = window.location.hostname;
+    return host === "localhost" || host === "127.0.0.1";
+  }
 
   function resolveInitialBackend() {
     const params = new URLSearchParams(window.location.search);
@@ -70,14 +76,14 @@
     }
     const stored = localStorage.getItem("poseid_api_base");
     if (stored && !stored.includes(".modal.run")) return stored.replace(/\/+$/, "");
-    const host = window.location.hostname;
-    if (host === "localhost" || host === "127.0.0.1") {
+    if (isLocalOriginHost()) {
       return window.location.origin;
     }
-    return DEFAULT_LOCAL_BACKEND;
+    return "";
   }
 
   let apiBase = resolveInitialBackend();
+  let backendReachable = false;
   let configState = {
     face_threshold: 0.55,
     margin_delta: 0.08,
@@ -100,11 +106,34 @@
   let overlayRafId = null;
   const smoothedTracks = new Map();
 
+  function showCloudSetup(message, allowClear = false) {
+    if (!el.cloudSetupCard) return;
+    if (message && el.cloudSetupDesc) {
+      el.cloudSetupDesc.textContent = message;
+    }
+    if (el.btnClearBackend) {
+      el.btnClearBackend.classList.toggle("hidden", !allowClear);
+    }
+    el.mjpegStream.removeAttribute("src");
+    el.mjpegStream.classList.add("hidden");
+    el.cloudSetupCard.classList.remove("hidden");
+  }
+
+  function hideCloudSetup() {
+    if (el.cloudSetupCard) {
+      el.cloudSetupCard.classList.add("hidden");
+    }
+    if (!browserCamActive) {
+      el.mjpegStream.classList.remove("hidden");
+    }
+  }
+
   function apiUrl(path) {
     return `${apiBase}${path}`;
   }
 
   function wsUrl(path) {
+    if (!apiBase) return "";
     const u = new URL(apiBase);
     u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
     const [pathname, search] = path.split("?");
@@ -133,6 +162,7 @@
   }
 
   async function patchConfig(partial) {
+    if (!apiBase) return;
     try {
       const resp = await fetch(apiUrl("/api/config"), {
         method: "PATCH",
@@ -222,6 +252,7 @@
   }
 
   async function refreshRegistry() {
+    if (!apiBase) return;
     try {
       const resp = await fetch(apiUrl("/api/registry"));
       if (!resp.ok) return;
@@ -302,6 +333,10 @@
   }
 
   async function submitUploadEnroll(force = false) {
+    if (!apiBase) {
+      showEnrollStatus("Connect your Colab T4 GPU backend first (click Colab T4 GPU -> Run all).", true);
+      return;
+    }
     const name = el.enrollName.value.trim();
     const files = el.enrollFiles.files;
     if (!name) {
@@ -360,6 +395,10 @@
   }
 
   async function submitSnapshotEnroll(force = false) {
+    if (!apiBase) {
+      showEnrollStatus("Connect your Colab T4 GPU backend first (click Colab T4 GPU -> Run all).", true);
+      return;
+    }
     const name = el.enrollName.value.trim();
     if (!name) {
       showEnrollStatus("Enter a name before capturing from live feed.", true);
@@ -418,7 +457,9 @@
       try { eventsSocket.close(); } catch (_) {}
       eventsSocket = null;
     }
-    const ws = new WebSocket(wsUrl("/ws/events"));
+    const targetWs = wsUrl("/ws/events");
+    if (!targetWs) return;
+    const ws = new WebSocket(targetWs);
     eventsSocket = ws;
 
     ws.onopen = () => {
@@ -447,9 +488,10 @@
       if (eventsSocket !== ws) return;
       el.wsIndicator.classList.remove("connected");
       el.wsIndicator.classList.add("error");
+      if (!apiBase || !backendReachable) return;
       setTimeout(() => {
-        if (eventsSocket === ws) connectEventsSocket();
-      }, 2000);
+        if (eventsSocket === ws && apiBase && backendReachable) connectEventsSocket();
+      }, 3000);
     };
   }
 
@@ -686,11 +728,17 @@
     el.camVideo.srcObject = null;
     el.camVideo.classList.add("hidden");
     el.camOverlay.classList.add("hidden");
-    el.mjpegStream.classList.remove("hidden");
-    el.mjpegStream.src = apiUrl("/api/stream");
+    if (apiBase && backendReachable) {
+      el.mjpegStream.classList.remove("hidden");
+      el.mjpegStream.src = apiUrl("/api/stream");
+    }
   }
 
   async function startBrowserCam() {
+    if (!apiBase) {
+      showEnrollStatus("No Colab backend connected yet. Click Colab T4 GPU -> Run all first.", true);
+      return;
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showEnrollStatus("Browser camera API unavailable (requires HTTPS or localhost).", true);
       return;
@@ -753,39 +801,74 @@
   }
 
   function reconnectBackend(newBase) {
-    apiBase = newBase.replace(/\/+$/, "");
+    const cleaned = String(newBase || "").trim().replace(/\/+$/, "");
+    apiBase = cleaned;
+    backendReachable = false;
+
+    if (!apiBase) {
+      localStorage.removeItem("poseid_api_base");
+      el.backendInput.value = "";
+      el.wsIndicator.classList.remove("connected");
+      el.wsIndicator.classList.add("error");
+      if (eventsSocket) {
+        try { eventsSocket.close(); } catch (_) {}
+        eventsSocket = null;
+      }
+      showCloudSetup(
+        "Run all YOLO11-Pose, ArcFace, and OSNet inference on free Google Colab T4 GPU so your laptop stays completely cool.",
+        false
+      );
+      showEnrollStatus("Waiting for Colab T4 GPU URL — click Open Colab T4 GPU -> Run all.", true);
+      return;
+    }
+
     localStorage.setItem("poseid_api_base", apiBase);
     el.backendInput.value = apiBase === window.location.origin ? "" : apiBase;
-    if (!browserCamActive) {
-      el.mjpegStream.src = apiUrl("/api/stream");
-    }
     fetch(apiUrl("/api/config"))
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
       })
       .then((cfg) => {
+        backendReachable = true;
         configState = cfg;
         syncConfigUI();
-        if (el.enrollStatus.textContent.startsWith("Backend offline")) {
+        hideCloudSetup();
+        if (!browserCamActive) {
+          el.mjpegStream.src = apiUrl("/api/stream");
+        }
+        if (el.enrollStatus.textContent.startsWith("Backend offline") || el.enrollStatus.textContent.startsWith("Waiting for Colab")) {
           el.enrollStatus.classList.add("hidden");
         }
+        refreshRegistry();
+        connectEventsSocket();
       })
       .catch(() => {
+        backendReachable = false;
+        el.wsIndicator.classList.remove("connected");
+        el.wsIndicator.classList.add("error");
+        showCloudSetup(
+          `Saved backend offline (${apiBase}). Click Open Colab T4 GPU -> Run all to generate a fresh live tunnel URL.`,
+          !isLocalOriginHost()
+        );
         showEnrollStatus(
-          `Backend offline at ${apiBase}. Paste your Colab or local URL above and click Connect.`,
+          `Backend offline at ${apiBase}. Click Colab T4 GPU -> Run all, then click its Dashboard button.`,
           true
         );
       });
-    refreshRegistry();
-    connectEventsSocket();
   }
 
   // Event bindings
+  if (el.btnClearBackend) {
+    el.btnClearBackend.addEventListener("click", () => {
+      reconnectBackend("");
+    });
+  }
+
   el.backendForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const val = el.backendInput.value.trim();
-    reconnectBackend(val || window.location.origin);
+    reconnectBackend(val || (isLocalOriginHost() ? window.location.origin : ""));
   });
 
   el.btnBrowserCam.addEventListener("click", () => {
@@ -810,15 +893,24 @@
 
   el.sourceForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!apiBase) {
+      showEnrollStatus("Connect a Colab T4 GPU backend first.", true);
+      return;
+    }
     const src = el.sourceInput.value.trim();
     if (!src) return;
     if (browserCamActive) await stopBrowserCam();
-    await fetch(apiUrl("/api/source"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source: src }),
-    });
-    el.sourceInput.value = "";
+    try {
+      await fetch(apiUrl("/api/source"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: src }),
+      });
+      el.sourceInput.value = "";
+    } catch (err) {
+      showEnrollStatus(`Source switch failed (${apiBase}).`, true);
+      console.error("Source switch error:", err);
+    }
   });
 
   el.enrollFiles.addEventListener("change", () => {

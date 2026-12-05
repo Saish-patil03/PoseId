@@ -39,9 +39,10 @@
 
     <div class="topbar-actions">
       <form id="backend-form" class="source-form">
-        <input id="backend-input" type="url" placeholder="Backend API URL" aria-label="Backend URL" />
+        <input id="backend-input" type="url" placeholder="Colab / Backend HTTPS URL" aria-label="Backend URL" />
         <button type="submit" class="btn btn-ghost">Connect</button>
       </form>
+      <a id="btn-launch-colab" class="btn btn-amber btn-link-action" href="https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb" target="_blank" rel="noopener" title="Run YOLO11-Pose + ArcFace + OSNet on free Google Colab T4 GPU (zero laptop heat)">Colab T4 GPU</a>
       <form id="source-form" class="source-form">
         <input id="source-input" type="text" placeholder="0 / RTSP / video.mp4" aria-label="Video Source" />
         <button type="submit" class="btn btn-ghost">Switch</button>
@@ -68,6 +69,21 @@
           <img id="mjpeg-stream" alt="PoseID Live Video Stream" />
           <video id="browser-cam-video" class="hidden" playsinline muted></video>
           <canvas id="browser-cam-overlay" class="hidden"></canvas>
+          <div id="cloud-setup-card" class="cloud-setup-card hidden">
+            <div class="cloud-setup-badge mono">COLAB T4 GPU · ZERO LAPTOP HEAT</div>
+            <h3>Connect Google Colab GPU Backend</h3>
+            <p id="cloud-setup-desc" class="muted">
+              Run all heavy YOLO11-Pose, ArcFace, and OSNet models on a free Google Colab T4 GPU instead of your laptop.
+            </p>
+            <ol class="cloud-steps">
+              <li>Open the notebook and click <strong>Runtime -&gt; Run all</strong> in Colab.</li>
+              <li>Click the green <strong>Open PoseID Dashboard (Connected to T4 GPU)</strong> button printed under Cell 2 (or paste its URL above and click Connect).</li>
+            </ol>
+            <div class="cloud-setup-actions">
+              <a class="btn btn-emerald btn-link-action" href="https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb" target="_blank" rel="noopener">Open Colab T4 GPU</a>
+              <button id="btn-clear-backend" class="btn btn-ghost hidden" type="button">Clear Saved URL</button>
+            </div>
+          </div>
         </div>
       </div>
 
