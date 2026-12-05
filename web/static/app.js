@@ -28,6 +28,7 @@
     camOverlay: document.getElementById("browser-cam-overlay"),
     cloudSetupCard: document.getElementById("cloud-setup-card"),
     cloudSetupDesc: document.getElementById("cloud-setup-desc"),
+    btnCopyColab: document.getElementById("btn-copy-colab"),
     btnClearBackend: document.getElementById("btn-clear-backend"),
     tracksSummary: document.getElementById("tracks-summary"),
     tracksGrid: document.getElementById("tracks-grid"),
@@ -765,6 +766,19 @@
   }
 
   // Event listeners
+  el.btnCopyColab.addEventListener("click", async () => {
+    const colabUrl = "https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb";
+    try {
+      await navigator.clipboard.writeText(colabUrl);
+      el.btnCopyColab.textContent = "Copied!";
+      setTimeout(() => {
+        el.btnCopyColab.textContent = "Copy Colab Link";
+      }, 1800);
+    } catch (_) {
+      window.prompt("Copy this Google Colab URL:", colabUrl);
+    }
+  });
+
   el.btnClearBackend.addEventListener("click", () => {
     hideEnrollStatus();
     reconnectBackend("");
