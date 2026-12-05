@@ -400,5 +400,6 @@ class PosePerception:
 
     def detect_single(self, frame: np.ndarray) -> List[TrackedPerson]:
         """Run stateless YOLO-Pose without mutating BoT-SORT tracker state."""
-        results = self._run_yolo(frame, track=False)
+        with self._track_lock:
+            results = self._run_yolo(frame, track=False)
         return self._extract_tracks(results, frame.shape, assign_dummy_ids=True)

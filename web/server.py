@@ -443,23 +443,24 @@ class PoseIDWebService:
 
     def count_clean_faces_in_frame(self, frame: np.ndarray) -> int:
         """Count distinct clean frontal faces visible in a frame before live snapshot enrollment."""
-        persons = self.pipeline.perception.detect_single(frame)
-        clean_boxes: List[Tuple[int, int, int, int]] = []
-        for person in persons:
-            q_res = self.pipeline.quality_gate.evaluate(frame, person.bbox, person.keypoints)
-            if not q_res.passed:
-                continue
-            face_res = self.pipeline.identity_engine.extract_face_embedding(
-                frame,
-                head_crop_roi=q_res.head_crop_roi,
-                quality_gate=self.pipeline.quality_gate,
-                expected_anchors=q_res.face_anchors,
-            )
-            if face_res is None:
-                continue
-            if not any(bbox_iou(face_res.face_bbox, existing) >= 0.35 for existing in clean_boxes):
-                clean_boxes.append(face_res.face_bbox)
-        return len(clean_boxes)
+        with self._infer_lock:
+            persons = self.pipeline.perception.detect_single(frame)
+            clean_boxes: List[Tuple[int, int, int, int]] = []
+            for person in persons:
+                q_res = self.pipeline.quality_gate.evaluate(frame, person.bbox, person.keypoints)
+                if not q_res.passed:
+                    continue
+                face_res = self.pipeline.identity_engine.extract_face_embedding(
+                    frame,
+                    head_crop_roi=q_res.head_crop_roi,
+                    quality_gate=self.pipeline.quality_gate,
+                    expected_anchors=q_res.face_anchors,
+                )
+                if face_res is None:
+                    continue
+                if not any(bbox_iou(face_res.face_bbox, existing) >= 0.35 for existing in clean_boxes):
+                    clean_boxes.append(face_res.face_bbox)
+            return len(clean_boxes)
 
     def enroll_images(
         self,
@@ -477,21 +478,24 @@ class PoseIDWebService:
         quals: List[float] = []
         tags: List[str] = []
         rejections: List[str] = []
+        upload_mode = tag == "web_upload"
 
-        for img in images:
-            face_res, q_res = extract_clean_face_from_image(
-                img,
-                quality_gate=self.pipeline.quality_gate,
-                identity_engine=self.pipeline.identity_engine,
-                perception=self.pipeline.perception,
-            )
-            if face_res is None:
-                reason = q_res.rejection_reason if (q_res and q_res.rejection_reason) else "no_clean_face"
-                rejections.append(reason)
-                continue
-            embs.append(face_res.embedding)
-            quals.append(q_res.quality_score if q_res else 1.0)
-            tags.append(tag)
+        with self._infer_lock:
+            for img in images:
+                face_res, q_res = extract_clean_face_from_image(
+                    img,
+                    quality_gate=self.pipeline.quality_gate,
+                    identity_engine=self.pipeline.identity_engine,
+                    perception=self.pipeline.perception,
+                    upload_mode=upload_mode,
+                )
+                if face_res is None:
+                    reason = q_res.rejection_reason if (q_res and q_res.rejection_reason) else "no_clean_face"
+                    rejections.append(reason)
+                    continue
+                embs.append(face_res.embedding)
+                quals.append(q_res.quality_score if q_res else 1.0)
+                tags.append(tag)
 
         if not embs:
             reason_summary = ", ".join(sorted(set(rejections))) if rejections else "no_face_detected"
@@ -634,6 +638,7 @@ def create_app(
         files: List[UploadFile] = File(...),
     ):
         decoded: List[np.ndarray] = []
+        failed_files: List[str] = []
         for f in files:
             raw = await f.read()
             if not raw:
@@ -642,11 +647,20 @@ def create_app(
             img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
             if img is not None:
                 decoded.append(img)
+            else:
+                failed_files.append(f.filename or "unknown")
 
         if not decoded:
-            raise HTTPException(status_code=400, detail="No valid image files provided.")
+            extra = f" (unreadable: {', '.join(failed_files[:3])})" if failed_files else ""
+            raise HTTPException(status_code=400, detail=f"No valid image files provided{extra}.")
 
-        status_code, body = service.enroll_images(name=name, images=decoded, force=force, tag="web_upload")
+        status_code, body = await asyncio.to_thread(
+            service.enroll_images,
+            name=name,
+            images=decoded,
+            force=force,
+            tag="web_upload",
+        )
         return JSONResponse(status_code=status_code, content=body)
 
     @app.post("/api/registry/enroll-snapshot")
@@ -664,7 +678,8 @@ def create_app(
                     "Keep only the person being enrolled in frame, or use Upload & Enroll with solo photos."
                 ),
             )
-        status_code, body = service.enroll_images(
+        status_code, body = await asyncio.to_thread(
+            service.enroll_images,
             name=payload.name,
             images=[raw_frame],
             force=payload.force,

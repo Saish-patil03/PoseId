@@ -461,6 +461,7 @@ class IdentityEngine:
         head_crop_roi: Optional[Tuple[int, int, int, int]] = None,
         quality_gate: Optional[QualityGate] = None,
         expected_anchors: Optional[Sequence[Tuple[float, float]]] = None,
+        quality_sink: Optional[List[QualityResult]] = None,
     ) -> Optional[FaceExtractionResult]:
         """Detect face, verify landmark ownership, align 5-pt crop, and extract 512-D ArcFace vector."""
         t0 = time.perf_counter()
@@ -559,6 +560,8 @@ class IdentityEngine:
         q_res: Optional[QualityResult] = None
         if quality_gate is not None:
             q_res = quality_gate.evaluate_detected_face(frame, face_bbox, kps5=kps5 if raw_kps is not None else None)
+            if quality_sink is not None:
+                quality_sink.append(q_res)
             if not q_res.passed:
                 return None
         else:

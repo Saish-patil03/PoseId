@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -472,6 +474,7 @@ class TestPoseIDCore(unittest.TestCase):
         emb = np.ones(512, dtype=np.float32) / float(np.sqrt(512.0))
 
         svc = PoseIDWebService.__new__(PoseIDWebService)
+        svc._infer_lock = threading.Lock()
         with tempfile.TemporaryDirectory() as tmp:
             cfg = PoseIDConfig()
             cfg.registry.db_path = str(Path(tmp) / "w.db")
@@ -496,6 +499,68 @@ class TestPoseIDCore(unittest.TestCase):
                 registry=reg,
             )
             self.assertEqual(svc.count_clean_faces_in_frame(frame), 2)
+            reg.close()
+
+    def test_upload_enrollment_lenient_mode_and_service_register(self) -> None:
+        from types import SimpleNamespace
+        import cv2
+        from enroll import extract_clean_face_from_image
+        from src import PoseIDConfig, PoseIDPipeline
+        from src.identity_engine import IdentityEngine
+        from src.quality_gate import QualityGate
+        from src.registry import EmbeddingRegistry
+        from web.server import PoseIDWebService
+
+        # Moderately textured portrait face (~55 Laplacian var: softer than strict 85 video gate, sharper than 25 upload floor)
+        soft_portrait = np.full((320, 320, 3), 120, dtype=np.uint8)
+        for y in range(60, 260, 8):
+            for x in range(60, 260, 8):
+                if ((x + y) // 8) % 2 == 0:
+                    soft_portrait[y:y + 8, x:x + 8] = 152
+        soft_portrait = cv2.GaussianBlur(soft_portrait, (3, 3), 0.7)
+
+        emb = np.ones(512, dtype=np.float32) / float(np.sqrt(512.0))
+        fake_face = SimpleNamespace(
+            bbox=np.array([70.0, 60.0, 250.0, 260.0], dtype=np.float32),
+            det_score=0.92,
+            normed_embedding=emb,
+            # Mild ~40 deg yaw (nose shifted right between eyes)
+            kps=np.array([[130.0, 130.0], [190.0, 130.0], [181.0, 155.0], [135.0, 200.0], [185.0, 200.0]], dtype=np.float32),
+        )
+
+        engine = IdentityEngine.__new__(IdentityEngine)
+        engine.cfg = PoseIDConfig()
+        engine.rec_model = None
+        engine.face_app = SimpleNamespace(get=lambda _img: [fake_face])
+        strict_gate = QualityGate(PoseIDConfig().quality_gate)
+
+        # Strict live-video mode rejects soft/40-deg portrait, preserving exact rejection reason
+        res_strict, q_strict = extract_clean_face_from_image(soft_portrait, strict_gate, engine, perception=None, upload_mode=False)
+        self.assertIsNone(res_strict)
+        self.assertIsNotNone(q_strict)
+        assert q_strict is not None
+        self.assertIn(q_strict.rejection_reason, ("extreme_yaw", "blurry"))
+
+        # Upload & Enroll mode accepts mild yaw & soft portrait cleanly and registers via PoseIDWebService
+        svc = PoseIDWebService.__new__(PoseIDWebService)
+        svc._infer_lock = threading.Lock()
+        svc._state_lock = threading.RLock()
+        svc._events = collections.deque(maxlen=50)
+        svc._event_seq = 0
+        svc.on_registry_mutation = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = PoseIDConfig()
+            cfg.registry.db_path = str(Path(tmp) / "up.db")
+            cfg.registry.index_path = str(Path(tmp) / "up.faiss")
+            reg = EmbeddingRegistry(cfg.registry)
+            fake_perc = SimpleNamespace(detect_single=lambda _img: [], device="cpu")
+            svc.pipeline = PoseIDPipeline(cfg, perception=fake_perc, quality_gate=strict_gate, identity_engine=engine, registry=reg)
+
+            status, body = svc.enroll_images(name="UploadUser", images=[soft_portrait], force=False, tag="web_upload")
+            self.assertEqual(status, 200, msg=f"Upload enroll failed: {body}")
+            self.assertEqual(body["accepted_count"], 1)
+            self.assertEqual(body["person"]["name"], "UploadUser")
             reg.close()
 
 

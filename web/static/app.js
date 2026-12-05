@@ -58,7 +58,7 @@
     btnCancelEnroll: document.getElementById("btn-cancel-enroll"),
   };
 
-  const DEFAULT_CLOUD_BACKEND = "https://saish-patil03--poseid-backend-fastapi-app.us-east.modal.run";
+  const DEFAULT_LOCAL_BACKEND = "http://127.0.0.1:8000";
 
   function resolveInitialBackend() {
     const params = new URLSearchParams(window.location.search);
@@ -69,12 +69,12 @@
       return cleaned;
     }
     const stored = localStorage.getItem("poseid_api_base");
-    if (stored) return stored.replace(/\/+$/, "");
+    if (stored && !stored.includes(".modal.run")) return stored.replace(/\/+$/, "");
     const host = window.location.hostname;
-    if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".modal.run")) {
+    if (host === "localhost" || host === "127.0.0.1") {
       return window.location.origin;
     }
-    return DEFAULT_CLOUD_BACKEND;
+    return DEFAULT_LOCAL_BACKEND;
   }
 
   let apiBase = resolveInitialBackend();
@@ -264,6 +264,43 @@
     }
   }
 
+  async function parseJsonSafe(resp) {
+    const rawText = await resp.text();
+    if (!rawText) return {};
+    try {
+      return JSON.parse(rawText);
+    } catch (_) {
+      return { detail: rawText.slice(0, 180) };
+    }
+  }
+
+  async function prepareUploadBlob(file) {
+    if (typeof createImageBitmap !== "function") return { blob: file, filename: file.name || "photo.jpg" };
+    let bmp = null;
+    try {
+      bmp = await createImageBitmap(file);
+      const maxSide = Math.max(bmp.width, bmp.height);
+      const scale = maxSide > 1280 ? 1280 / maxSide : 1;
+      const w = Math.max(2, Math.round(bmp.width * scale));
+      const h = Math.max(2, Math.round(bmp.height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bmp, 0, 0, w, h);
+      const jpegBlob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.90));
+      if (jpegBlob && jpegBlob.size > 0) {
+        const stem = (file.name || "photo").replace(/\.[^.]+$/, "");
+        return { blob: jpegBlob, filename: `${stem}.jpg` };
+      }
+    } catch (_) {
+      // Fallback to raw File upload if browser cannot decode format
+    } finally {
+      if (bmp && typeof bmp.close === "function") bmp.close();
+    }
+    return { blob: file, filename: file.name || "photo.jpg" };
+  }
+
   async function submitUploadEnroll(force = false) {
     const name = el.enrollName.value.trim();
     const files = el.enrollFiles.files;
@@ -276,34 +313,50 @@
       return;
     }
 
-    const fd = new FormData();
-    fd.append("name", name);
-    fd.append("force", force ? "true" : "false");
-    for (const f of files) {
-      fd.append("files", f);
-    }
+    const submitBtn = el.enrollForm.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    showEnrollStatus(`Processing & uploading ${files.length} photo(s)...`);
 
-    const resp = await fetch(apiUrl("/api/registry/enroll"), { method: "POST", body: fd });
-    const data = await resp.json();
-    if (resp.status === 409) {
-      el.conflictText.textContent = data.detail || "Potential duplicate identity detected.";
-      el.conflictBanner.classList.remove("hidden");
-      pendingEnrollAction = () => submitUploadEnroll(true);
-      return;
-    }
-    if (!resp.ok) {
-      const reasons = Array.isArray(data.rejected_reasons) && data.rejected_reasons.length
-        ? ` [${data.rejected_reasons.join(", ")}]`
-        : "";
-      showEnrollStatus((data.detail || "Enrollment failed.") + reasons, true);
-      return;
-    }
+    try {
+      const fd = new FormData();
+      fd.append("name", name);
+      fd.append("force", force ? "true" : "false");
+      for (const f of files) {
+        const prepared = await prepareUploadBlob(f);
+        fd.append("files", prepared.blob, prepared.filename);
+      }
 
-    hideConflict();
-    showEnrollStatus(`Enrolled ${data.person.name} (+${data.accepted_count} clean, ${data.rejected_count} filtered).`);
-    el.enrollFiles.value = "";
-    el.fileLabel.textContent = "Select multi-angle photos (optional for live capture)";
-    refreshRegistry();
+      const resp = await fetch(apiUrl("/api/registry/enroll"), { method: "POST", body: fd });
+      const data = await parseJsonSafe(resp);
+      if (resp.status === 409) {
+        el.conflictText.textContent = data.detail || "Potential duplicate identity detected.";
+        el.conflictBanner.classList.remove("hidden");
+        pendingEnrollAction = () => submitUploadEnroll(true);
+        showEnrollStatus("Duplicate check paused enrollment — choose Force Enroll or Cancel.", true);
+        return;
+      }
+      if (!resp.ok) {
+        const reasons = Array.isArray(data.rejected_reasons) && data.rejected_reasons.length
+          ? ` [${data.rejected_reasons.join(", ")}]`
+          : "";
+        showEnrollStatus((data.detail || `Enrollment failed (HTTP ${resp.status}).`) + reasons, true);
+        return;
+      }
+
+      hideConflict();
+      showEnrollStatus(`Enrolled ${data.person.name} (+${data.accepted_count} clean, ${data.rejected_count} filtered).`);
+      el.enrollFiles.value = "";
+      el.fileLabel.textContent = "Select multi-angle photos (optional for live capture)";
+      refreshRegistry();
+    } catch (err) {
+      showEnrollStatus(
+        `Upload failed — cannot reach backend (${apiBase}). Paste a live Colab/local URL above and click Connect.`,
+        true
+      );
+      console.error("Upload enroll error:", err);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   }
 
   async function submitSnapshotEnroll(force = false) {
@@ -312,25 +365,38 @@
       showEnrollStatus("Enter a name before capturing from live feed.", true);
       return;
     }
-    const resp = await fetch(apiUrl("/api/registry/enroll-snapshot"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, force }),
-    });
-    const data = await resp.json();
-    if (resp.status === 409) {
-      el.conflictText.textContent = data.detail || "Potential duplicate identity detected.";
-      el.conflictBanner.classList.remove("hidden");
-      pendingEnrollAction = () => submitSnapshotEnroll(true);
-      return;
+    el.btnEnrollSnapshot.disabled = true;
+    showEnrollStatus("Capturing live frame & extracting face...");
+    try {
+      const resp = await fetch(apiUrl("/api/registry/enroll-snapshot"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, force }),
+      });
+      const data = await parseJsonSafe(resp);
+      if (resp.status === 409) {
+        el.conflictText.textContent = data.detail || "Potential duplicate identity detected.";
+        el.conflictBanner.classList.remove("hidden");
+        pendingEnrollAction = () => submitSnapshotEnroll(true);
+        showEnrollStatus("Duplicate check paused capture — choose Force Enroll or Cancel.", true);
+        return;
+      }
+      if (!resp.ok) {
+        showEnrollStatus(data.detail || `Live capture failed (HTTP ${resp.status}).`, true);
+        return;
+      }
+      hideConflict();
+      showEnrollStatus(`Captured & enrolled ${data.person.name} (total=${data.person.sample_count}).`);
+      refreshRegistry();
+    } catch (err) {
+      showEnrollStatus(
+        `Capture failed — cannot reach backend (${apiBase}). Make sure backend is connected.`,
+        true
+      );
+      console.error("Snapshot enroll error:", err);
+    } finally {
+      el.btnEnrollSnapshot.disabled = false;
     }
-    if (!resp.ok) {
-      showEnrollStatus(data.detail || "Live capture failed Quality Gate.", true);
-      return;
-    }
-    hideConflict();
-    showEnrollStatus(`Captured & enrolled ${data.person.name} (total=${data.person.sample_count}).`);
-    refreshRegistry();
   }
 
   function scheduleSliderPatch() {
@@ -694,12 +760,23 @@
       el.mjpegStream.src = apiUrl("/api/stream");
     }
     fetch(apiUrl("/api/config"))
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((cfg) => {
         configState = cfg;
         syncConfigUI();
+        if (el.enrollStatus.textContent.startsWith("Backend offline")) {
+          el.enrollStatus.classList.add("hidden");
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        showEnrollStatus(
+          `Backend offline at ${apiBase}. Paste your Colab or local URL above and click Connect.`,
+          true
+        );
+      });
     refreshRegistry();
     connectEventsSocket();
   }

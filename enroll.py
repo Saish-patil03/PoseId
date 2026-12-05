@@ -44,14 +44,40 @@ def extract_clean_face_from_image(
     quality_gate: QualityGate,
     identity_engine: IdentityEngine,
     perception: Optional[PosePerception] = None,
+    upload_mode: bool = False,
 ) -> Tuple[Optional[FaceExtractionResult], Optional[QualityResult]]:
     """Run pose-guided (or direct SCRFD fallback) quality gate + 5-pt ArcFace extraction."""
     if frame is None or frame.size == 0:
         return None, None
 
+    work_img = frame
+    if upload_mode:
+        h, w = work_img.shape[:2]
+        max_dim = max(h, w)
+        if max_dim > 1280:
+            scale = 1280.0 / float(max_dim)
+            work_img = cv2.resize(
+                work_img,
+                (max(2, int(round(w * scale))), max(2, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        upload_cfg = quality_gate.cfg.model_copy(
+            update={
+                "min_face_width": min(quality_gate.cfg.min_face_width, 40),
+                "min_face_height": min(quality_gate.cfg.min_face_height, 40),
+                "min_laplacian_var": min(quality_gate.cfg.min_laplacian_var, 25.0),
+                "max_yaw_degrees": max(quality_gate.cfg.max_yaw_degrees, 52.0),
+                "min_frontality_score": min(quality_gate.cfg.min_frontality_score, 0.25),
+            }
+        )
+        active_gate = QualityGate(upload_cfg)
+    else:
+        active_gate = quality_gate
+
     last_quality: Optional[QualityResult] = None
+    fallback_qualities: List[QualityResult] = []
     if perception is not None:
-        persons = perception.detect_single(frame)
+        persons = perception.detect_single(work_img)
         if persons:
             # Pick the largest/most prominent person in frame
             persons.sort(
@@ -59,28 +85,30 @@ def extract_clean_face_from_image(
                 reverse=True,
             )
             for person in persons:
-                q_res = quality_gate.evaluate(frame, person.bbox, person.keypoints)
+                q_res = active_gate.evaluate(work_img, person.bbox, person.keypoints)
                 last_quality = q_res
                 if not q_res.passed:
                     continue
                 face_res = identity_engine.extract_face_embedding(
-                    frame,
+                    work_img,
                     head_crop_roi=q_res.head_crop_roi,
-                    quality_gate=quality_gate,
+                    quality_gate=active_gate,
                     expected_anchors=q_res.face_anchors,
+                    quality_sink=fallback_qualities,
                 )
                 if face_res is not None:
                     return face_res, (face_res.quality or q_res)
 
-    # Fallback for tightly cropped portrait images where full-body pose is not visible
+    # Fallback for tightly cropped portrait images or portraits where pose keypoints are partial
     face_res = identity_engine.extract_face_embedding(
-        frame,
+        work_img,
         head_crop_roi=None,
-        quality_gate=quality_gate,
+        quality_gate=active_gate,
+        quality_sink=fallback_qualities,
     )
     if face_res is not None:
         return face_res, face_res.quality
-    return None, last_quality
+    return None, (fallback_qualities[-1] if fallback_qualities else last_quality)
 
 
 def _build_stage_plan(target_samples: int) -> List[Tuple[str, str, int]]:
