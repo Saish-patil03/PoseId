@@ -3,176 +3,118 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PoseID — Multi-Modal Person Identity</title>
+  <title>PoseID — Person Identity</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-pulse" id="ws-indicator" title="WebSocket Status"></span>
+      <span class="status-dot" id="ws-indicator" title="Backend connection status"></span>
       <span class="brand-title">PoseID</span>
-      <span class="brand-sub">MULTI-MODAL IDENTITY ENGINE</span>
-    </div>
-
-    <div class="telemetry-strip">
-      <div class="metric-pill">
-        <span class="metric-label">FPS</span>
-        <span class="metric-value mono" id="stat-fps">0.0</span>
-      </div>
-      <div class="metric-pill">
-        <span class="metric-label">POSE</span>
-        <span class="metric-value mono" id="stat-pose">0.0 ms</span>
-      </div>
-      <div class="metric-pill">
-        <span class="metric-label">FACE</span>
-        <span class="metric-value mono" id="stat-face">0.0 ms</span>
-      </div>
-      <div class="metric-pill">
-        <span class="metric-label">RE-ID</span>
-        <span class="metric-value mono" id="stat-reid">0.0 ms</span>
-      </div>
-      <div class="metric-pill">
-        <span class="metric-label">DEVICE</span>
-        <span class="metric-value mono" id="stat-device">--</span>
-      </div>
+      <span class="status-pill mono" id="status-pill">Disconnected</span>
     </div>
 
     <div class="topbar-actions">
-      <form id="backend-form" class="source-form">
-        <input id="backend-input" type="url" placeholder="Colab / Backend HTTPS URL" aria-label="Backend URL" />
+      <form id="backend-form" class="connect-form">
+        <input id="backend-input" type="url" placeholder="Colab Tunnel URL (https://...)" aria-label="Backend URL" />
         <button type="submit" class="btn btn-ghost">Connect</button>
       </form>
-      <a id="btn-launch-colab" class="btn btn-amber btn-link-action" href="https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb" target="_blank" rel="noopener" title="Run YOLO11-Pose + ArcFace + OSNet on free Google Colab T4 GPU (zero laptop heat)">Colab T4 GPU</a>
-      <form id="source-form" class="source-form">
-        <input id="source-input" type="text" placeholder="0 / RTSP / video.mp4" aria-label="Video Source" />
-        <button type="submit" class="btn btn-ghost">Switch</button>
-      </form>
-      <button id="btn-browser-cam" class="btn btn-toggle" type="button" title="Stream browser webcam to connected backend">Browser Cam</button>
-      <button id="btn-skeleton" class="btn btn-toggle active" type="button">Skeleton</button>
-      <button id="btn-debug" class="btn btn-toggle active" type="button">Debug</button>
+      <a
+        id="btn-launch-colab"
+        class="btn btn-amber btn-link-action"
+        href="https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb"
+        target="_blank"
+        rel="noopener"
+        title="Run AI models on free Google Colab T4 GPU instead of your laptop"
+      >
+        Colab T4 GPU
+      </a>
+      <button id="btn-browser-cam" class="btn btn-primary" type="button">Start Camera</button>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- Left Primary Video & Active Tracks -->
+    <!-- Left Column: Camera Stage & Detected People -->
     <section class="stage-column">
-      <div class="video-card">
-        <div class="video-header">
-          <span class="card-label">LIVE PERCEPTION STREAM</span>
-          <div class="video-badges">
-            <span class="badge badge-neutral mono" id="badge-reid">OSNET</span>
-            <span class="badge badge-neutral mono" id="badge-backend">FAISS</span>
-            <span class="badge badge-live">LIVE</span>
-          </div>
+      <div class="card video-card">
+        <div class="card-header">
+          <span class="section-title">Live Feed</span>
+          <button id="btn-skeleton" class="btn btn-chip active" type="button">Skeleton</button>
         </div>
+
         <div class="video-frame-wrap">
-          <img id="mjpeg-stream" alt="PoseID Live Video Stream" />
+          <img id="mjpeg-stream" alt="Live stream" />
           <video id="browser-cam-video" class="hidden" playsinline muted></video>
           <canvas id="browser-cam-overlay" class="hidden"></canvas>
+
           <div id="cloud-setup-card" class="cloud-setup-card hidden">
-            <div class="cloud-setup-badge mono">COLAB T4 GPU · ZERO LAPTOP HEAT</div>
-            <h3>Connect Google Colab GPU Backend</h3>
+            <span class="cloud-badge mono">COLAB T4 GPU · ZERO LAPTOP HEAT</span>
+            <h2>Connect Cloud GPU Backend</h2>
             <p id="cloud-setup-desc" class="muted">
-              Run all heavy YOLO11-Pose, ArcFace, and OSNet models on a free Google Colab T4 GPU instead of your laptop.
+              Run all YOLO11-Pose, ArcFace, and OSNet models on Google Colab instead of your laptop.
             </p>
             <ol class="cloud-steps">
-              <li>Open the notebook and click <strong>Runtime -&gt; Run all</strong> in Colab.</li>
-              <li>Click the green <strong>Open PoseID Dashboard (Connected to T4 GPU)</strong> button printed under Cell 2 (or paste its URL above and click Connect).</li>
+              <li>Open Colab and click <strong>Runtime -&gt; Run all</strong>.</li>
+              <li>Click the green <strong>Open PoseID Dashboard</strong> button printed under Cell 2.</li>
             </ol>
             <div class="cloud-setup-actions">
-              <a class="btn btn-emerald btn-link-action" href="https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb" target="_blank" rel="noopener">Open Colab T4 GPU</a>
+              <a
+                class="btn btn-primary btn-link-action"
+                href="https://colab.research.google.com/github/Saish-patil03/PoseId/blob/main/colab_backend.ipynb"
+                target="_blank"
+                rel="noopener"
+              >
+                Open Colab T4 GPU
+              </a>
               <button id="btn-clear-backend" class="btn btn-ghost hidden" type="button">Clear Saved URL</button>
             </div>
           </div>
         </div>
       </div>
 
-      <div class="panel tracks-panel">
-        <div class="panel-header">
-          <span class="card-label">ACTIVE TRACKS</span>
-          <span class="mono muted" id="tracks-summary">0 Active</span>
+      <div class="card tracks-card">
+        <div class="card-header">
+          <span class="section-title">Detected</span>
+          <span class="muted mono" id="tracks-summary">0 in frame</span>
         </div>
         <div id="tracks-grid" class="tracks-grid">
-          <div class="empty-state">No people currently tracked in frame.</div>
+          <div class="empty-state">Start camera to identify people in real time.</div>
         </div>
       </div>
     </section>
 
-    <!-- Right Sidebar: Calibration, Event Log, Enrollment -->
+    <!-- Right Column: People Registry -->
     <aside class="sidebar">
-      <!-- Threshold Calibration -->
-      <section class="panel">
-        <div class="panel-header">
-          <span class="card-label">ANTI-FALSE-POSITIVE CALIBRATION</span>
-          <span class="mono muted">DUAL-CHECK</span>
-        </div>
-
-        <div class="slider-group">
-          <div class="slider-row">
-            <label for="slider-face-thresh">Face Cosine Threshold</label>
-            <span class="mono val" id="val-face-thresh">0.55</span>
-          </div>
-          <input id="slider-face-thresh" type="range" min="0.35" max="0.75" step="0.01" value="0.55" />
-        </div>
-
-        <div class="slider-group">
-          <div class="slider-row">
-            <label for="slider-margin">Margin Delta (sim₁ − sim₂)</label>
-            <span class="mono val" id="val-margin">0.08</span>
-          </div>
-          <input id="slider-margin" type="range" min="0.00" max="0.25" step="0.01" value="0.08" />
-        </div>
-
-        <div class="slider-group">
-          <div class="slider-row">
-            <label for="slider-reid-thresh">Body Re-ID Threshold</label>
-            <span class="mono val" id="val-reid-thresh">0.76</span>
-          </div>
-          <input id="slider-reid-thresh" type="range" min="0.45" max="0.85" step="0.01" value="0.76" />
-        </div>
-      </section>
-
-      <!-- Detection Event Log -->
-      <section class="panel events-panel">
-        <div class="panel-header">
-          <span class="card-label">REAL-TIME DETECTION LOG</span>
-          <button id="btn-clear-log" class="btn-link" type="button">Clear</button>
-        </div>
-        <div id="event-log" class="event-log">
-          <div class="empty-state">Waiting for identity events...</div>
-        </div>
-      </section>
-
-      <!-- Enrollment & Registry Panel -->
-      <section class="panel registry-panel">
-        <div class="panel-header">
-          <span class="card-label">IDENTITY REGISTRY</span>
-          <span class="mono muted" id="registry-count">0 Enrolled</span>
+      <section class="card registry-card">
+        <div class="card-header">
+          <span class="section-title">People</span>
+          <span class="muted mono" id="registry-count">0 enrolled</span>
         </div>
 
         <form id="enroll-form" class="enroll-form">
-          <input id="enroll-name" type="text" placeholder="Person name (e.g. Alice)" required />
-          <label class="file-drop" for="enroll-files">
+          <input id="enroll-name" type="text" placeholder="Person name" autocomplete="off" required />
+          <label id="file-drop" class="file-drop" for="enroll-files">
             <input id="enroll-files" type="file" accept="image/*" multiple />
-            <span id="file-label">Select multi-angle photos (optional for live capture)</span>
+            <span id="file-label">Drop or select photos</span>
           </label>
           <div class="enroll-actions">
-            <button type="submit" class="btn btn-emerald">Upload &amp; Enroll</button>
-            <button id="btn-enroll-snapshot" type="button" class="btn btn-amber">Capture Live</button>
+            <button id="btn-upload-enroll" type="submit" class="btn btn-primary">Upload &amp; Enroll</button>
+            <button id="btn-enroll-snapshot" type="button" class="btn btn-ghost">Capture Live</button>
           </div>
         </form>
 
         <div id="enroll-status" class="enroll-status hidden"></div>
+
         <div id="conflict-banner" class="conflict-banner hidden">
           <p id="conflict-text"></p>
           <div class="conflict-btns">
-            <button id="btn-force-enroll" type="button" class="btn btn-crimson">Force Enroll</button>
+            <button id="btn-force-enroll" type="button" class="btn btn-danger">Force Enroll</button>
             <button id="btn-cancel-enroll" type="button" class="btn btn-ghost">Cancel</button>
           </div>
         </div>
 
         <div id="registry-list" class="registry-list">
-          <div class="empty-state">No identities enrolled yet.</div>
+          <div class="empty-state">No people enrolled yet.</div>
         </div>
       </section>
     </aside>

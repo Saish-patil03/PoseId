@@ -11,26 +11,18 @@
   const COLORS = {
     LOCKED: "#10B981",
     VERIFYING: "#F59E0B",
-    UNKNOWN: "#FF2A4D",
+    UNKNOWN: "#FF3B5C",
     SKELETON: "#56C4E6",
   };
 
   const el = {
     wsIndicator: document.getElementById("ws-indicator"),
-    statFps: document.getElementById("stat-fps"),
-    statPose: document.getElementById("stat-pose"),
-    statFace: document.getElementById("stat-face"),
-    statReID: document.getElementById("stat-reid"),
-    statDevice: document.getElementById("stat-device"),
-    badgeReID: document.getElementById("badge-reid"),
-    badgeBackend: document.getElementById("badge-backend"),
+    statusPill: document.getElementById("status-pill"),
     backendForm: document.getElementById("backend-form"),
     backendInput: document.getElementById("backend-input"),
-    sourceForm: document.getElementById("source-form"),
-    sourceInput: document.getElementById("source-input"),
+    btnLaunchColab: document.getElementById("btn-launch-colab"),
     btnBrowserCam: document.getElementById("btn-browser-cam"),
     btnSkeleton: document.getElementById("btn-skeleton"),
-    btnDebug: document.getElementById("btn-debug"),
     mjpegStream: document.getElementById("mjpeg-stream"),
     camVideo: document.getElementById("browser-cam-video"),
     camOverlay: document.getElementById("browser-cam-overlay"),
@@ -39,20 +31,14 @@
     btnClearBackend: document.getElementById("btn-clear-backend"),
     tracksSummary: document.getElementById("tracks-summary"),
     tracksGrid: document.getElementById("tracks-grid"),
-    sliderFace: document.getElementById("slider-face-thresh"),
-    sliderMargin: document.getElementById("slider-margin"),
-    sliderReID: document.getElementById("slider-reid-thresh"),
-    valFace: document.getElementById("val-face-thresh"),
-    valMargin: document.getElementById("val-margin"),
-    valReID: document.getElementById("val-reid-thresh"),
-    eventLog: document.getElementById("event-log"),
-    btnClearLog: document.getElementById("btn-clear-log"),
     registryCount: document.getElementById("registry-count"),
     registryList: document.getElementById("registry-list"),
     enrollForm: document.getElementById("enroll-form"),
     enrollName: document.getElementById("enroll-name"),
+    fileDrop: document.getElementById("file-drop"),
     enrollFiles: document.getElementById("enroll-files"),
     fileLabel: document.getElementById("file-label"),
+    btnUploadEnroll: document.getElementById("btn-upload-enroll"),
     btnEnrollSnapshot: document.getElementById("btn-enroll-snapshot"),
     enrollStatus: document.getElementById("enroll-status"),
     conflictBanner: document.getElementById("conflict-banner"),
@@ -84,49 +70,21 @@
 
   let apiBase = resolveInitialBackend();
   let backendReachable = false;
-  let configState = {
-    face_threshold: 0.55,
-    margin_delta: 0.08,
-    reid_threshold: 0.76,
-    show_skeleton: true,
-    show_debug: true,
-  };
+  let showSkeleton = true;
   let pendingEnrollAction = null;
-  let sliderTimer = null;
-  let renderedEvents = [];
+  let droppedFiles = null;
   let eventsSocket = null;
 
-  // 60 FPS client video + smoothed overlay state
+  // 60 FPS client camera preview + smoothed overlay state
   let browserCamActive = false;
   let camMediaStream = null;
   let camCaptureCanvas = null;
   let inferSocket = null;
   let inferInFlight = false;
+  let inferSentAtMs = 0;
   let camPumpTimer = null;
   let overlayRafId = null;
   const smoothedTracks = new Map();
-
-  function showCloudSetup(message, allowClear = false) {
-    if (!el.cloudSetupCard) return;
-    if (message && el.cloudSetupDesc) {
-      el.cloudSetupDesc.textContent = message;
-    }
-    if (el.btnClearBackend) {
-      el.btnClearBackend.classList.toggle("hidden", !allowClear);
-    }
-    el.mjpegStream.removeAttribute("src");
-    el.mjpegStream.classList.add("hidden");
-    el.cloudSetupCard.classList.remove("hidden");
-  }
-
-  function hideCloudSetup() {
-    if (el.cloudSetupCard) {
-      el.cloudSetupCard.classList.add("hidden");
-    }
-    if (!browserCamActive) {
-      el.mjpegStream.classList.remove("hidden");
-    }
-  }
 
   function apiUrl(path) {
     return `${apiBase}${path}`;
@@ -150,10 +108,21 @@
       .replaceAll('"', "&quot;");
   }
 
+  function setStatus(text, state = "idle") {
+    el.statusPill.textContent = text;
+    el.statusPill.classList.toggle("live", state === "live");
+    el.wsIndicator.classList.toggle("connected", state === "live");
+    el.wsIndicator.classList.toggle("error", state === "error");
+  }
+
   function showEnrollStatus(msg, isError = false) {
     el.enrollStatus.textContent = msg;
     el.enrollStatus.classList.remove("hidden", "error");
     if (isError) el.enrollStatus.classList.add("error");
+  }
+
+  function hideEnrollStatus() {
+    el.enrollStatus.classList.add("hidden");
   }
 
   function hideConflict() {
@@ -161,93 +130,72 @@
     pendingEnrollAction = null;
   }
 
-  async function patchConfig(partial) {
-    if (!apiBase) return;
+  function showCloudSetup(message, allowClear = false) {
+    if (message) el.cloudSetupDesc.textContent = message;
+    el.btnClearBackend.classList.toggle("hidden", !allowClear);
+    el.mjpegStream.removeAttribute("src");
+    el.mjpegStream.classList.add("hidden");
+    el.cloudSetupCard.classList.remove("hidden");
+  }
+
+  function hideCloudSetup() {
+    el.cloudSetupCard.classList.add("hidden");
+    if (!browserCamActive) {
+      el.mjpegStream.classList.remove("hidden");
+    }
+  }
+
+  function updateSkeletonButton() {
+    el.btnSkeleton.classList.toggle("active", Boolean(showSkeleton));
+  }
+
+  async function patchSkeletonConfig(nextVal) {
+    showSkeleton = Boolean(nextVal);
+    updateSkeletonButton();
+    if (!apiBase || !backendReachable) return;
     try {
-      const resp = await fetch(apiUrl("/api/config"), {
+      await fetch(apiUrl("/api/config"), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(partial),
+        body: JSON.stringify({ show_skeleton: showSkeleton, show_debug: false }),
       });
-      if (!resp.ok) return;
-      configState = await resp.json();
-      syncConfigUI();
-    } catch (err) {
-      console.error("Config update error:", err);
-    }
+    } catch (_) {}
   }
 
-  function syncConfigUI() {
-    el.sliderFace.value = configState.face_threshold;
-    el.sliderMargin.value = configState.margin_delta;
-    el.sliderReID.value = configState.reid_threshold;
-    el.valFace.textContent = Number(configState.face_threshold).toFixed(2);
-    el.valMargin.textContent = Number(configState.margin_delta).toFixed(2);
-    el.valReID.textContent = Number(configState.reid_threshold).toFixed(2);
-    el.btnSkeleton.classList.toggle("active", Boolean(configState.show_skeleton));
-    el.btnDebug.classList.toggle("active", Boolean(configState.show_debug));
+  function renderStatusFromTelemetry(t) {
+    if (!t || !backendReachable) return;
+    const fps = Number(t.fps || 0);
+    const dev = String(t.device || "GPU").toUpperCase();
+    setStatus(fps > 0.5 ? `${dev} · ${fps.toFixed(0)} FPS` : `${dev} · Ready`, "live");
   }
 
-  function renderTelemetry(t) {
-    if (!t) return;
-    el.statFps.textContent = Number(t.fps || 0).toFixed(1);
-    el.statPose.textContent = `${Number(t.pose_ms || 0).toFixed(1)} ms`;
-    el.statFace.textContent = `${Number(t.face_ms || 0).toFixed(1)} ms`;
-    el.statReID.textContent = `${Number(t.reid_ms || 0).toFixed(1)} ms`;
-    el.statDevice.textContent = String(t.device || "--").toUpperCase();
-    el.badgeReID.textContent = String(t.reid_backbone || "OSNET").toUpperCase();
-    el.badgeBackend.textContent = String(t.registry_backend || "NUMPY").toUpperCase();
-    if (!el.sourceInput.matches(":focus") && t.source !== undefined) {
-      el.sourceInput.placeholder = `Source: ${t.source}`;
-    }
-  }
-
-  function renderTracks(tracks, telemetry) {
+  function renderTracks(tracks) {
     const tList = tracks || [];
-    const locked = telemetry ? telemetry.locked_count : 0;
-    const unk = telemetry ? telemetry.unknown_count : 0;
-    el.tracksSummary.textContent = `${tList.length} Active | ${locked} Locked | ${unk} Unknown`;
+    el.tracksSummary.textContent = `${tList.length} in frame`;
 
     if (tList.length === 0) {
-      el.tracksGrid.innerHTML = '<div class="empty-state">No people currently tracked in frame.</div>';
+      el.tracksGrid.innerHTML = browserCamActive
+        ? '<div class="empty-state">No people detected in frame.</div>'
+        : '<div class="empty-state">Start camera to identify people in real time.</div>';
       return;
     }
 
     el.tracksGrid.innerHTML = tList
       .map((trk) => {
         const cls = trk.state === "LOCKED" ? "locked" : trk.state === "UNKNOWN" ? "unknown" : "verifying";
-        const conf = trk.confidence > 0 ? trk.confidence.toFixed(2) : "--";
-        const gateText = trk.gate_passed
-          ? `yaw ${trk.yaw_deg ?? 0}° | blur ${trk.sharpness ?? 0}`
-          : `gate: ${trk.gate_reason || "wait"}`;
+        const pct = trk.confidence > 0 ? `${Math.round(trk.confidence * 100)}%` : "";
+        const badge = trk.state === "LOCKED"
+          ? `Verified${pct ? ` · ${pct}` : ""}`
+          : trk.state === "UNKNOWN"
+            ? "Unrecognized"
+            : "Verifying...";
         return `
           <div class="track-card ${cls}">
-            <div class="track-top">
-              <span class="track-name">#${trk.track_id} ${escapeHtml(trk.label)}</span>
-              <span class="mono">${escapeHtml(trk.modality)}</span>
-            </div>
-            <div class="track-meta mono">sim: ${conf} · votes: ${escapeHtml(trk.votes)} · ${escapeHtml(gateText)}</div>
+            <span class="track-name">${escapeHtml(trk.label)}</span>
+            <span class="track-badge mono">${escapeHtml(badge)}</span>
           </div>
         `;
       })
-      .join("");
-  }
-
-  function prependEvents(newEvents) {
-    if (!newEvents || newEvents.length === 0) return;
-    renderedEvents = [...newEvents, ...renderedEvents].slice(0, 80);
-    el.eventLog.innerHTML = renderedEvents
-      .map(
-        (ev) => `
-        <div class="event-item ${escapeHtml(ev.kind)}">
-          <span class="event-ts mono">${escapeHtml(ev.timestamp)}</span>
-          <div>
-            <span class="mono muted">${escapeHtml(ev.modality || "")}</span>
-            <span>${escapeHtml(ev.message)}</span>
-          </div>
-        </div>
-      `
-      )
       .join("");
   }
 
@@ -258,10 +206,10 @@
       if (!resp.ok) return;
       const data = await resp.json();
       const persons = data.persons || [];
-      el.registryCount.textContent = `${persons.length} Enrolled (${String(data.backend || "").toUpperCase()})`;
+      el.registryCount.textContent = `${persons.length} enrolled`;
 
       if (persons.length === 0) {
-        el.registryList.innerHTML = '<div class="empty-state">No identities enrolled yet.</div>';
+        el.registryList.innerHTML = '<div class="empty-state">No people enrolled yet.</div>';
         return;
       }
 
@@ -271,9 +219,9 @@
           <div class="registry-item">
             <div>
               <div class="registry-item-name">${escapeHtml(p.name)}</div>
-              <div class="registry-item-meta mono">${p.sample_count} templates · ${escapeHtml(p.person_id)}</div>
+              <div class="registry-item-meta mono">${p.sample_count} sample${p.sample_count === 1 ? "" : "s"}</div>
             </div>
-            <button class="btn btn-ghost btn-delete" data-person-id="${escapeHtml(p.person_id)}" type="button">Delete</button>
+            <button class="btn btn-ghost btn-delete" data-person-id="${escapeHtml(p.person_id)}" type="button">Remove</button>
           </div>
         `
         )
@@ -283,10 +231,17 @@
         btn.addEventListener("click", async () => {
           const pid = btn.getAttribute("data-person-id");
           if (!pid) return;
-          const delResp = await fetch(apiUrl(`/api/registry/${encodeURIComponent(pid)}`), { method: "DELETE" });
-          if (delResp.ok) {
-            showEnrollStatus("Identity removed from registry.");
-            refreshRegistry();
+          btn.disabled = true;
+          try {
+            const delResp = await fetch(apiUrl(`/api/registry/${encodeURIComponent(pid)}`), { method: "DELETE" });
+            if (delResp.ok) {
+              showEnrollStatus("Removed from registry.");
+              refreshRegistry();
+            }
+          } catch (_) {
+            showEnrollStatus("Could not reach backend to remove person.", true);
+          } finally {
+            btn.disabled = false;
           }
         });
       });
@@ -301,7 +256,7 @@
     try {
       return JSON.parse(rawText);
     } catch (_) {
-      return { detail: rawText.slice(0, 180) };
+      return { detail: rawText.slice(0, 160) };
     }
   }
 
@@ -325,32 +280,42 @@
         return { blob: jpegBlob, filename: `${stem}.jpg` };
       }
     } catch (_) {
-      // Fallback to raw File upload if browser cannot decode format
+      // Fallback to original file if decode is unsupported
     } finally {
       if (bmp && typeof bmp.close === "function") bmp.close();
     }
     return { blob: file, filename: file.name || "photo.jpg" };
   }
 
+  function selectedUploadFiles() {
+    if (droppedFiles && droppedFiles.length > 0) return droppedFiles;
+    return el.enrollFiles.files;
+  }
+
+  function clearSelectedFiles() {
+    droppedFiles = null;
+    el.enrollFiles.value = "";
+    el.fileLabel.textContent = "Drop or select photos";
+  }
+
   async function submitUploadEnroll(force = false) {
-    if (!apiBase) {
-      showEnrollStatus("Connect your Colab T4 GPU backend first (click Colab T4 GPU -> Run all).", true);
+    if (!apiBase || !backendReachable) {
+      showEnrollStatus("Connect a Colab T4 GPU backend first.", true);
       return;
     }
     const name = el.enrollName.value.trim();
-    const files = el.enrollFiles.files;
+    const files = selectedUploadFiles();
     if (!name) {
       showEnrollStatus("Please enter a person name.", true);
       return;
     }
     if (!files || files.length === 0) {
-      showEnrollStatus("Select at least one photo, or click 'Capture Live'.", true);
+      showEnrollStatus("Select at least one photo, or click Capture Live.", true);
       return;
     }
 
-    const submitBtn = el.enrollForm.querySelector('button[type="submit"]');
-    if (submitBtn) submitBtn.disabled = true;
-    showEnrollStatus(`Processing & uploading ${files.length} photo(s)...`);
+    el.btnUploadEnroll.disabled = true;
+    showEnrollStatus(`Enrolling ${files.length} photo${files.length === 1 ? "" : "s"}...`);
 
     try {
       const fd = new FormData();
@@ -364,48 +329,45 @@
       const resp = await fetch(apiUrl("/api/registry/enroll"), { method: "POST", body: fd });
       const data = await parseJsonSafe(resp);
       if (resp.status === 409) {
-        el.conflictText.textContent = data.detail || "Potential duplicate identity detected.";
+        el.conflictText.textContent = data.detail || "Similar person already enrolled.";
         el.conflictBanner.classList.remove("hidden");
         pendingEnrollAction = () => submitUploadEnroll(true);
-        showEnrollStatus("Duplicate check paused enrollment — choose Force Enroll or Cancel.", true);
+        hideEnrollStatus();
         return;
       }
       if (!resp.ok) {
         const reasons = Array.isArray(data.rejected_reasons) && data.rejected_reasons.length
-          ? ` [${data.rejected_reasons.join(", ")}]`
+          ? ` (${data.rejected_reasons.join(", ")})`
           : "";
         showEnrollStatus((data.detail || `Enrollment failed (HTTP ${resp.status}).`) + reasons, true);
         return;
       }
 
       hideConflict();
-      showEnrollStatus(`Enrolled ${data.person.name} (+${data.accepted_count} clean, ${data.rejected_count} filtered).`);
-      el.enrollFiles.value = "";
-      el.fileLabel.textContent = "Select multi-angle photos (optional for live capture)";
+      showEnrollStatus(`Enrolled ${data.person.name} (+${data.accepted_count} photo${data.accepted_count === 1 ? "" : "s"}).`);
+      clearSelectedFiles();
       refreshRegistry();
     } catch (err) {
-      showEnrollStatus(
-        `Upload failed — cannot reach backend (${apiBase}). Paste a live Colab/local URL above and click Connect.`,
-        true
-      );
+      showEnrollStatus("Upload failed — Colab backend is unreachable.", true);
       console.error("Upload enroll error:", err);
     } finally {
-      if (submitBtn) submitBtn.disabled = false;
+      el.btnUploadEnroll.disabled = false;
     }
   }
 
   async function submitSnapshotEnroll(force = false) {
-    if (!apiBase) {
-      showEnrollStatus("Connect your Colab T4 GPU backend first (click Colab T4 GPU -> Run all).", true);
+    if (!apiBase || !backendReachable) {
+      showEnrollStatus("Connect a Colab T4 GPU backend first.", true);
       return;
     }
     const name = el.enrollName.value.trim();
     if (!name) {
-      showEnrollStatus("Enter a name before capturing from live feed.", true);
+      showEnrollStatus("Enter a name before capturing from camera.", true);
       return;
     }
+
     el.btnEnrollSnapshot.disabled = true;
-    showEnrollStatus("Capturing live frame & extracting face...");
+    showEnrollStatus("Capturing frame...");
     try {
       const resp = await fetch(apiUrl("/api/registry/enroll-snapshot"), {
         method: "POST",
@@ -414,42 +376,25 @@
       });
       const data = await parseJsonSafe(resp);
       if (resp.status === 409) {
-        el.conflictText.textContent = data.detail || "Potential duplicate identity detected.";
+        el.conflictText.textContent = data.detail || "Similar person already enrolled.";
         el.conflictBanner.classList.remove("hidden");
         pendingEnrollAction = () => submitSnapshotEnroll(true);
-        showEnrollStatus("Duplicate check paused capture — choose Force Enroll or Cancel.", true);
+        hideEnrollStatus();
         return;
       }
       if (!resp.ok) {
-        showEnrollStatus(data.detail || `Live capture failed (HTTP ${resp.status}).`, true);
+        showEnrollStatus(data.detail || "No clear face ready — start camera and look forward.", true);
         return;
       }
       hideConflict();
-      showEnrollStatus(`Captured & enrolled ${data.person.name} (total=${data.person.sample_count}).`);
+      showEnrollStatus(`Captured & enrolled ${data.person.name}.`);
       refreshRegistry();
     } catch (err) {
-      showEnrollStatus(
-        `Capture failed — cannot reach backend (${apiBase}). Make sure backend is connected.`,
-        true
-      );
+      showEnrollStatus("Capture failed — backend unreachable.", true);
       console.error("Snapshot enroll error:", err);
     } finally {
       el.btnEnrollSnapshot.disabled = false;
     }
-  }
-
-  function scheduleSliderPatch() {
-    el.valFace.textContent = Number(el.sliderFace.value).toFixed(2);
-    el.valMargin.textContent = Number(el.sliderMargin.value).toFixed(2);
-    el.valReID.textContent = Number(el.sliderReID.value).toFixed(2);
-    if (sliderTimer) clearTimeout(sliderTimer);
-    sliderTimer = setTimeout(() => {
-      patchConfig({
-        face_threshold: Number(el.sliderFace.value),
-        margin_delta: Number(el.sliderMargin.value),
-        reid_threshold: Number(el.sliderReID.value),
-      });
-    }, 90);
   }
 
   function connectEventsSocket() {
@@ -462,22 +407,14 @@
     const ws = new WebSocket(targetWs);
     eventsSocket = ws;
 
-    ws.onopen = () => {
-      el.wsIndicator.classList.remove("error");
-      el.wsIndicator.classList.add("connected");
-    };
-
     ws.onmessage = (evt) => {
       if (browserCamActive) return;
       try {
         const msg = JSON.parse(evt.data);
-        renderTelemetry(msg.telemetry);
-        renderTracks(msg.tracks, msg.telemetry);
-        if (msg.events && msg.events.length > 0) {
-          prependEvents(msg.events);
-          if (msg.events.some((e) => e.kind === "REGISTRY")) {
-            refreshRegistry();
-          }
+        renderStatusFromTelemetry(msg.telemetry);
+        renderTracks(msg.tracks);
+        if (msg.events && msg.events.some((e) => e.kind === "REGISTRY")) {
+          refreshRegistry();
         }
       } catch (err) {
         console.error("WebSocket message parse error:", err);
@@ -486,8 +423,6 @@
 
     ws.onclose = () => {
       if (eventsSocket !== ws) return;
-      el.wsIndicator.classList.remove("connected");
-      el.wsIndicator.classList.add("error");
       if (!apiBase || !backendReachable) return;
       setTimeout(() => {
         if (eventsSocket === ws && apiBase && backendReachable) connectEventsSocket();
@@ -599,9 +534,8 @@
       const x2 = rect.x + st.bbox[2] * rect.w;
       const y2 = rect.y + st.bbox[3] * rect.h;
 
-      // Skeleton overlay
-      if (configState.show_skeleton && st.kpts) {
-        ctx.lineWidth = 2;
+      if (showSkeleton && st.kpts) {
+        ctx.lineWidth = 1.75;
         ctx.strokeStyle = COLORS.SKELETON;
         for (const [i, j] of COCO_SKELETON) {
           if (st.kpts[i] && st.kpts[j] && st.kpts[i][2] >= 0.35 && st.kpts[j][2] >= 0.35) {
@@ -617,22 +551,19 @@
             const ky = rect.y + kp[1] * rect.h;
             ctx.fillStyle = color;
             ctx.beginPath();
-            ctx.arc(kx, ky, 3, 0, Math.PI * 2);
+            ctx.arc(kx, ky, 2.5, 0, Math.PI * 2);
             ctx.fill();
-            ctx.strokeStyle = "#FFFFFF";
-            ctx.lineWidth = 1;
-            ctx.stroke();
           }
         }
       }
 
-      // Bounding box + corner brackets
+      // Clean bounding box + corner accents
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
       ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-      const cl = Math.max(10, Math.min(24, (x2 - x1) / 5, (y2 - y1) / 5));
-      ctx.lineWidth = 3;
+      const cl = Math.max(10, Math.min(20, (x2 - x1) / 5, (y2 - y1) / 5));
+      ctx.lineWidth = 2.5;
       ctx.beginPath();
       ctx.moveTo(x1, y1 + cl); ctx.lineTo(x1, y1); ctx.lineTo(x1 + cl, y1);
       ctx.moveTo(x2 - cl, y1); ctx.lineTo(x2, y1); ctx.lineTo(x2, y1 + cl);
@@ -640,38 +571,17 @@
       ctx.moveTo(x2 - cl, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - cl);
       ctx.stroke();
 
-      // Label pill
-      const confStr = trk.confidence > 0 ? trk.confidence.toFixed(2) : "--";
-      const header = `#${trk.track_id} ${trk.label}  ${confStr}  ${trk.modality}`;
+      // Minimalist Name badge
+      const pct = trk.confidence > 0 ? ` ${Math.round(trk.confidence * 100)}%` : "";
+      const header = trk.state === "LOCKED" ? `${trk.label}${pct}` : trk.label;
       ctx.font = "600 12px -apple-system, BlinkMacSystemFont, Inter, sans-serif";
       const textW = ctx.measureText(header).width;
       const pillH = 22;
       const pillY = Math.max(0, y1 - pillH - 2);
       ctx.fillStyle = color;
       ctx.fillRect(x1, pillY, textW + 14, pillH);
-      ctx.fillStyle = trk.state === "UNKNOWN" ? "#FFFFFF" : "#0B0C10";
+      ctx.fillStyle = trk.state === "UNKNOWN" ? "#FFFFFF" : "#07140E";
       ctx.fillText(header, x1 + 7, pillY + 15);
-
-      if (configState.show_debug) {
-        if (trk.face_bbox) {
-          const fx1 = rect.x + trk.face_bbox[0] * rect.w;
-          const fy1 = rect.y + trk.face_bbox[1] * rect.h;
-          const fx2 = rect.x + trk.face_bbox[2] * rect.w;
-          const fy2 = rect.y + trk.face_bbox[3] * rect.h;
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1;
-          ctx.strokeRect(fx1, fy1, fx2 - fx1, fy2 - fy1);
-        }
-        const gateTag = trk.gate_passed ? "PASS" : `SKIP:${trk.gate_reason || "wait"}`;
-        const dbg = `yaw:${trk.yaw_deg ?? 0}° blur:${trk.sharpness ?? 0} [${gateTag}]`;
-        ctx.font = "500 11px ui-monospace, Menlo, monospace";
-        const dw = ctx.measureText(dbg).width;
-        const dy = Math.min(cssH - 6, y2 + 16);
-        ctx.fillStyle = "rgba(11, 12, 16, 0.85)";
-        ctx.fillRect(x1, dy - 13, dw + 10, 17);
-        ctx.fillStyle = "#A8AEBA";
-        ctx.fillText(dbg, x1 + 5, dy);
-      }
     }
 
     overlayRafId = requestAnimationFrame(drawOverlayFrame);
@@ -679,7 +589,8 @@
 
   function sendNextCamFrame() {
     if (!browserCamActive || !inferSocket || inferSocket.readyState !== WebSocket.OPEN) return;
-    if (inferInFlight || el.camVideo.videoWidth === 0) return;
+    if (inferInFlight && (performance.now() - inferSentAtMs) < 4000) return;
+    if (el.camVideo.videoWidth === 0) return;
 
     if (!camCaptureCanvas) camCaptureCanvas = document.createElement("canvas");
     const targetW = Math.min(512, el.camVideo.videoWidth || 512);
@@ -690,6 +601,7 @@
     ctx.drawImage(el.camVideo, 0, 0, targetW, targetH);
 
     inferInFlight = true;
+    inferSentAtMs = performance.now();
     camCaptureCanvas.toBlob(
       (blob) => {
         if (!blob || !inferSocket || inferSocket.readyState !== WebSocket.OPEN) {
@@ -706,6 +618,8 @@
   async function stopBrowserCam() {
     browserCamActive = false;
     el.btnBrowserCam.classList.remove("active");
+    el.btnBrowserCam.textContent = "Start Camera";
+
     if (overlayRafId) {
       cancelAnimationFrame(overlayRafId);
       overlayRafId = null;
@@ -728,6 +642,8 @@
     el.camVideo.srcObject = null;
     el.camVideo.classList.add("hidden");
     el.camOverlay.classList.add("hidden");
+    renderTracks([]);
+
     if (apiBase && backendReachable) {
       el.mjpegStream.classList.remove("hidden");
       el.mjpegStream.src = apiUrl("/api/stream");
@@ -735,12 +651,12 @@
   }
 
   async function startBrowserCam() {
-    if (!apiBase) {
-      showEnrollStatus("No Colab backend connected yet. Click Colab T4 GPU -> Run all first.", true);
+    if (!apiBase || !backendReachable) {
+      showEnrollStatus("Connect a Colab T4 GPU backend first.", true);
       return;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showEnrollStatus("Browser camera API unavailable (requires HTTPS or localhost).", true);
+      showEnrollStatus("Browser camera requires HTTPS or localhost.", true);
       return;
     }
     try {
@@ -758,6 +674,7 @@
 
     browserCamActive = true;
     el.btnBrowserCam.classList.add("active");
+    el.btnBrowserCam.textContent = "Stop Camera";
     el.mjpegStream.classList.add("hidden");
     el.mjpegStream.removeAttribute("src");
     el.camVideo.classList.remove("hidden");
@@ -767,8 +684,7 @@
 
     inferSocket = new WebSocket(wsUrl("/ws/infer?format=json"));
     inferSocket.onopen = () => {
-      el.wsIndicator.classList.remove("error");
-      el.wsIndicator.classList.add("connected");
+      setStatus("Camera Live", "live");
       sendNextCamFrame();
     };
     inferSocket.onmessage = (evt) => {
@@ -776,25 +692,21 @@
       try {
         const res = JSON.parse(evt.data);
         updateSmoothedTargets(res.tracks);
-        renderTelemetry(res.telemetry);
-        renderTracks(res.tracks, res.telemetry);
-        if (res.events && res.events.length > 0) {
-          prependEvents(res.events);
-        }
+        renderStatusFromTelemetry(res.telemetry);
+        renderTracks(res.tracks);
       } catch (err) {
-        console.error("Cloud infer parse error:", err);
+        console.error("Inference parse error:", err);
       }
       if (browserCamActive) {
-        setTimeout(sendNextCamFrame, 10);
+        setTimeout(sendNextCamFrame, 12);
       }
     };
     inferSocket.onclose = () => {
       if (browserCamActive) stopBrowserCam();
     };
 
-    // Fallback watchdog if a frame packet dropped before response
     camPumpTimer = setInterval(() => {
-      if (browserCamActive && !inferInFlight) {
+      if (browserCamActive) {
         sendNextCamFrame();
       }
     }, 350);
@@ -808,22 +720,22 @@
     if (!apiBase) {
       localStorage.removeItem("poseid_api_base");
       el.backendInput.value = "";
-      el.wsIndicator.classList.remove("connected");
-      el.wsIndicator.classList.add("error");
+      setStatus("Not Connected", "idle");
       if (eventsSocket) {
         try { eventsSocket.close(); } catch (_) {}
         eventsSocket = null;
       }
       showCloudSetup(
-        "Run all YOLO11-Pose, ArcFace, and OSNet inference on free Google Colab T4 GPU so your laptop stays completely cool.",
+        "Run all YOLO11-Pose, ArcFace, and OSNet models on free Google Colab T4 GPU so your laptop stays completely cool.",
         false
       );
-      showEnrollStatus("Waiting for Colab T4 GPU URL — click Open Colab T4 GPU -> Run all.", true);
       return;
     }
 
     localStorage.setItem("poseid_api_base", apiBase);
     el.backendInput.value = apiBase === window.location.origin ? "" : apiBase;
+    setStatus("Connecting...", "idle");
+
     fetch(apiUrl("/api/config"))
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -831,39 +743,32 @@
       })
       .then((cfg) => {
         backendReachable = true;
-        configState = cfg;
-        syncConfigUI();
+        showSkeleton = Boolean(cfg.show_skeleton);
+        updateSkeletonButton();
         hideCloudSetup();
+        hideEnrollStatus();
+        setStatus("Connected", "live");
         if (!browserCamActive) {
           el.mjpegStream.src = apiUrl("/api/stream");
-        }
-        if (el.enrollStatus.textContent.startsWith("Backend offline") || el.enrollStatus.textContent.startsWith("Waiting for Colab")) {
-          el.enrollStatus.classList.add("hidden");
         }
         refreshRegistry();
         connectEventsSocket();
       })
       .catch(() => {
         backendReachable = false;
-        el.wsIndicator.classList.remove("connected");
-        el.wsIndicator.classList.add("error");
+        setStatus("Offline", "error");
         showCloudSetup(
-          `Saved backend offline (${apiBase}). Click Open Colab T4 GPU -> Run all to generate a fresh live tunnel URL.`,
+          `Saved backend offline (${apiBase}). Open Colab T4 GPU and run all cells to get a fresh URL.`,
           !isLocalOriginHost()
-        );
-        showEnrollStatus(
-          `Backend offline at ${apiBase}. Click Colab T4 GPU -> Run all, then click its Dashboard button.`,
-          true
         );
       });
   }
 
-  // Event bindings
-  if (el.btnClearBackend) {
-    el.btnClearBackend.addEventListener("click", () => {
-      reconnectBackend("");
-    });
-  }
+  // Event listeners
+  el.btnClearBackend.addEventListener("click", () => {
+    hideEnrollStatus();
+    reconnectBackend("");
+  });
 
   el.backendForm.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -879,43 +784,33 @@
     }
   });
 
-  el.sliderFace.addEventListener("input", scheduleSliderPatch);
-  el.sliderMargin.addEventListener("input", scheduleSliderPatch);
-  el.sliderReID.addEventListener("input", scheduleSliderPatch);
-
   el.btnSkeleton.addEventListener("click", () => {
-    patchConfig({ show_skeleton: !configState.show_skeleton });
-  });
-
-  el.btnDebug.addEventListener("click", () => {
-    patchConfig({ show_debug: !configState.show_debug });
-  });
-
-  el.sourceForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (!apiBase) {
-      showEnrollStatus("Connect a Colab T4 GPU backend first.", true);
-      return;
-    }
-    const src = el.sourceInput.value.trim();
-    if (!src) return;
-    if (browserCamActive) await stopBrowserCam();
-    try {
-      await fetch(apiUrl("/api/source"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: src }),
-      });
-      el.sourceInput.value = "";
-    } catch (err) {
-      showEnrollStatus(`Source switch failed (${apiBase}).`, true);
-      console.error("Source switch error:", err);
-    }
+    patchSkeletonConfig(!showSkeleton);
   });
 
   el.enrollFiles.addEventListener("change", () => {
+    droppedFiles = null;
     const count = el.enrollFiles.files ? el.enrollFiles.files.length : 0;
-    el.fileLabel.textContent = count > 0 ? `${count} image(s) selected` : "Select multi-angle photos (optional for live capture)";
+    el.fileLabel.textContent = count > 0 ? `${count} photo${count === 1 ? "" : "s"} selected` : "Drop or select photos";
+  });
+
+  el.fileDrop.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    el.fileDrop.classList.add("dragover");
+  });
+
+  el.fileDrop.addEventListener("dragleave", () => {
+    el.fileDrop.classList.remove("dragover");
+  });
+
+  el.fileDrop.addEventListener("drop", (e) => {
+    e.preventDefault();
+    el.fileDrop.classList.remove("dragover");
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length > 0) {
+      droppedFiles = files;
+      el.fileLabel.textContent = `${files.length} photo${files.length === 1 ? "" : "s"} selected`;
+    }
   });
 
   el.enrollForm.addEventListener("submit", (e) => {
@@ -928,10 +823,6 @@
     if (pendingEnrollAction) pendingEnrollAction();
   });
   el.btnCancelEnroll.addEventListener("click", hideConflict);
-  el.btnClearLog.addEventListener("click", () => {
-    renderedEvents = [];
-    el.eventLog.innerHTML = '<div class="empty-state">Log cleared.</div>';
-  });
 
   // Boot
   reconnectBackend(apiBase);
