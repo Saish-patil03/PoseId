@@ -9,10 +9,10 @@
   ];
 
   const COLORS = {
-    LOCKED: "#10B981",
-    VERIFYING: "#F59E0B",
-    UNKNOWN: "#FF3B5C",
-    SKELETON: "#56C4E6",
+    LOCKED: "#86EFAC",
+    VERIFYING: "#D4D4D8",
+    UNKNOWN: "#FDA4AF",
+    SKELETON: "rgba(244, 244, 245, 0.52)",
   };
 
   const el = {
@@ -581,7 +581,7 @@
       const pillY = Math.max(0, y1 - pillH - 2);
       ctx.fillStyle = color;
       ctx.fillRect(x1, pillY, textW + 14, pillH);
-      ctx.fillStyle = trk.state === "UNKNOWN" ? "#FFFFFF" : "#07140E";
+      ctx.fillStyle = "#09090B";
       ctx.fillText(header, x1 + 7, pillY + 15);
     }
 
